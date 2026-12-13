@@ -1,0 +1,313 @@
+{
+  "schema": "mr-trace-design-stats-v1",
+  "status": "implementation_contract",
+  "date": "2026-12-13",
+  "baseline": {
+    "repo": "https://github.com/ayumurephael/TRACE",
+    "sha": "aaf1f755388514304378f97e0ef1f16b42a48daf",
+    "config": "TraceConfig",
+    "system": "F",
+    "architecture_id": "srsa-acer-gru-w256-v1"
+  },
+  "model": {
+    "architecture_id": "mr-trace-w256-atf-stats-v1",
+    "stream_width": 256,
+    "blocks": 8,
+    "shared_across_internal_resolutions": true,
+    "tied_across_depth": false,
+    "patch_width": 8,
+    "token_input_features": 32,
+    "temporal_heads": 8,
+    "relation_heads": 8,
+    "readout_heads": 8,
+    "route_slots": 2,
+    "route_dim": 32,
+    "lag_radius": 8,
+    "tau_min": 0.05,
+    "initial_tau_linspace": [
+      0.1,
+      5,
+      16
+    ],
+    "layer_norm_eps": 0.00001,
+    "ffn_ratio": 4,
+    "dropout": 0,
+    "point_seeds": 2,
+    "internal_scales": [
+      1,
+      8,
+      32
+    ],
+    "input_kernel": "per_resolution_sensor_shared_masked_softmax",
+    "native_identity": true,
+    "phase": 0,
+    "tail": "partial",
+    "block_center": "arithmetic_mean_actual_input_row_timestamps",
+    "fusion": {
+      "placement": "after_block8_and_final_stream_norms",
+      "snapshots": [
+        [
+          1,
+          8
+        ],
+        [
+          1,
+          8,
+          32
+        ]
+      ],
+      "mode": "split",
+      "up": "two_adjacent_actual_centers_clamp_renormalize_positive_valid",
+      "down": "masked_depthwise_softmax_kernel_stride_ratio",
+      "init_kernel_logits": 0,
+      "projection": "identity_init_linear_without_bias",
+      "tying": "no_tying_across_stage_source_target_stream",
+      "gate_hidden": 64,
+      "gate_count": 10,
+      "gate_output_weight_init": 0,
+      "gate_self_mass_full_support_init": 0.75,
+      "gate_other_bias": 0,
+      "gate_activation": "gelu",
+      "residual": "convex_anchored"
+    },
+    "point_heads": {
+      "post_fusion": true,
+      "count": 3,
+      "initialization": "deepcopy_native_untied",
+      "native_unpatch_shared_with_reconstruction": true,
+      "score": "align_logits_then_valid_mean_softplus",
+      "training_link": "one_minus_exp_negative_score",
+      "output": "inverse_softplus_equivalent_logit",
+      "logsp_tail": -30,
+      "log_s_tail": -25
+    },
+    "root": {
+      "input_scale": 1,
+      "normalization": "slot_channel_time",
+      "ordered_features": 4104,
+      "evidence": "post_ln_before_point_classifier",
+      "iterations": 3,
+      "tied": true,
+      "lag_radius": 8,
+      "gru_hidden": 512,
+      "gru_precision": "fp32",
+      "gru_init": "pytorch_uniform",
+      "gru_bias": true,
+      "pool_inverse_temperature": 1
+    },
+    "reconstruction": {
+      "branch": 1,
+      "mode": "native_only_without_atf",
+      "mask_version": "srsa-mask-v1",
+      "rate": 0.15,
+      "restore_one_if_all": true,
+      "mask_scope": "entire_selected_token_including_statistics_before_any_attention",
+      "clean_coarse_features": false
+    },
+    "parameter_count": {
+      "train": 47044495,
+      "joint": 46518414,
+      "tsad": 37060101,
+      "train_score_only": 45540981,
+      "train_common_gate": 47044495,
+      "shared_tokenizer": 82688
+    },
+    "config": "MultiResolutionConfig",
+    "fusion_mode": "split",
+    "fusion_modes": {
+      "split": "independent_stream_weights",
+      "common": "shared_weights_from_mean_logits",
+      "none": "score_only"
+    },
+    "tokenizer": {
+      "type": "CorrectedProjection",
+      "in_features": 32,
+      "out_features": 256,
+      "shared_across_internal_resolutions": true,
+      "order": [
+        "8_scale_values",
+        "8_scale_observation_flags",
+        "8_scale_row_flags",
+        "8_native_statistics"
+      ],
+      "statistics": {
+        "order": [
+          "mean",
+          "std",
+          "min",
+          "max",
+          "mean_abs_diff",
+          "mean_abs_diff2",
+          "median",
+          "iqr"
+        ],
+        "input": "normalized_current_model_window_before_internal_pooling",
+        "support_rows": {
+          "1": 8,
+          "8": 64,
+          "32": 256
+        },
+        "window_origin": 0,
+        "exclude_missing_and_padding": true,
+        "normalize_per_patch": false,
+        "std_correction": 0,
+        "differences": "absolute_first_and_second_differences_of_contiguous_visible_rows_inside_patch",
+        "time_delta_scaling": false,
+        "quantile_method": "linear",
+        "empty_value": 0,
+        "dtype": "float32"
+      }
+    }
+  },
+  "data": {
+    "edition": "replacement-2016k-v2",
+    "sampler": "replacement-window-stratified-v1",
+    "normalization": "sster-prefix64-median-iqr-clip30-v1",
+    "channels": [
+      1,
+      4,
+      8,
+      16,
+      32,
+      64,
+      128
+    ],
+    "windows_per_width": 288000,
+    "physical_steps": [
+      256,
+      512,
+      1024,
+      2048,
+      4096,
+      8192
+    ],
+    "healthy_fraction": 0.2,
+    "train_windows": 2016000,
+    "validation_windows": 336000,
+    "test_windows": 336000
+  },
+  "training": {
+    "initialization": "scratch",
+    "seeds": [
+      17,
+      29,
+      43
+    ],
+    "world_size": 6,
+    "global_batch": 24,
+    "microbatch": 1,
+    "steps": 30000,
+    "exposures": 720000,
+    "warmup_steps": 3000,
+    "lr_peak": 0.0003,
+    "lr_end": 0.00003,
+    "optimizer": "AdamW",
+    "betas": [
+      0.9,
+      0.95
+    ],
+    "eps": 1e-8,
+    "decay_linear_and_gru_weights_only": 0.05,
+    "clip_grad_norm": 1,
+    "loss_version": "mr-root-coordinate-bce-point-pooled-bce-masked-scalar-mse-v1",
+    "loss_order": [
+      "rca",
+      "tsad",
+      "reconstruction"
+    ],
+    "coefficients": [
+      1,
+      1,
+      1
+    ],
+    "denominators": [
+      "eligible_known_seen_channels",
+      "known_seen_rows",
+      "measured_masked_scalars"
+    ],
+    "recovery_interval": 1000,
+    "selection_steps": [
+      8000,
+      16000,
+      24000,
+      30000
+    ],
+    "selection": "max_half_sum_root_map_point_ap_earliest_tie",
+    "checkpoint_blocks": true,
+    "checkpoint_decoder": true,
+    "execution_profile": "adaptive-lag-v1", "runtime_tiles": {"channel":64,"source":512,"time":256,"patch_max":64}, "tiles": {
+      "channel": 16,
+      "source": 128,
+      "time": 64,
+      "patch_max": 8,
+      "acer_channel": 32,
+      "acer_query": 64,
+      "acer_key": 32
+    },
+    "timing": {
+      "warmup": 8,
+      "minimum_steps": 96,
+      "budget_hours": 72,
+      "safety_factor_train": 1.1
+    }
+  },
+  "benchmark": {
+    "id": "tsb-ad-m-mean-softplus-mr-logit-v1",
+    "split": "TSB-AD-M-Eva",
+    "files": 180,
+    "official_metrics_sha": "303dffbfc11612995b17b06633f8c9d0ea0e38e5",
+    "period_input": "first_feature_csv_precision_rank1",
+    "outer_scales": [
+      1,
+      2,
+      4,
+      8,
+      16,
+      32
+    ],
+    "diagnostic_outer_scales": [
+      1
+    ],
+    "illustration_outer_scales": [
+      1,
+      8,
+      32
+    ],
+    "window": 2048,
+    "stride": 512,
+    "tail": "unique_end_aligned",
+    "window_normalization": "local_median_iqr_linear_clip30",
+    "reference_prefix": false,
+    "order": [
+      "full_file_block_mean",
+      "view_window",
+      "local_normalize",
+      "mr_inference_with_window_native_statistics",
+      "mean_overlapping_equivalent_logits",
+      "center_interpolate",
+      "softplus",
+      "mean_outer_scores"
+    ],
+    "score_dtype": "float64",
+    "primary": "VUS-PR",
+    "metrics": [
+      "VUS-PR",
+      "VUS-ROC",
+      "AUC-PR",
+      "AUC-ROC",
+      "Standard-F1",
+      "PA-F1",
+      "Event-based-F1",
+      "R-based-F1",
+      "Affiliation-F"
+    ],
+    "bootstrap": {
+      "unit": "observation_cluster_within_source",
+      "seed": 17,
+      "draws": 40000,
+      "interval_per_contrast": 0.975
+    },
+    "rca_window": 512,
+    "rca_stride": 128
+  }
+}

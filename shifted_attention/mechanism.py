@@ -31,6 +31,9 @@ def dense_relation(layer, z, c_prev, query, source, *, diagnostics=False, includ
     Slot TV uses only identifiable (at least two eligible donors) head/receiver
     rows. Local slot TV uses only source patches with two currently visible donors.
     """
+    from .gw_srsa import GainSRSA
+    if isinstance(layer, GainSRSA):
+        return _dense_gain(layer,z,c_prev,query,source,diagnostics,include_weights)
     b,n,p,s = z.shape
     h,k,e = layer.heads,layer.slots,layer.head_dim
     def heads(x):
@@ -137,10 +140,17 @@ def probe_batch(model, batch, layers=None, *, include_weights=False):
     if not ids or len(set(ids)) != len(ids) or any(i<0 or i>=len(model.blocks) for i in ids):
         raise ValueError("Select distinct valid zero-based encoder layers")
     handles, results = [], {}
+    gain = getattr(model.config, "route_version", None) == "gain-weighted-mm3-v1"
+    calls = {i:0 for i in ids}
     def hook_for(index):
         def collect(module,args):
             _, report = dense_relation(module,*args,diagnostics=True,include_weights=include_weights)
-            results[str(index)] = report
+            key = str(index)
+            if gain:
+                scale = (1,8,32)[calls[index]]
+                key = f"clean/{scale}/{index}"
+                calls[index]+=1
+            results[key] = report
         return collect
     try:
         for i in ids:
@@ -153,5 +163,44 @@ def probe_batch(model, batch, layers=None, *, include_weights=False):
     finally:
         for handle in handles:
             handle.remove()
+    if gain:
+        if set(calls.values())!={3}:
+            raise RuntimeError("GW diagnostics expected one call per internal scale")
+        return dict(view="clean", weight_axes="B,H,K,target_channel,source_channel",
+                    key_axes="view/internal_scale/zero_based_block", layers=results)
     return dict(view="clean",weight_axes="B,H,K,target_channel,source_channel",
                 denominators="global TV: head/receiver with at least 2 eligible donors; local TV: head/receiver/source-patch with at least 2 currently visible donors; local candidate histogram: receiver with any valid patch and source patch with any valid channel", layers=results)
+
+def _dense_gain(layer, z, previous, query, source, diagnostics, include_weights):
+    """Dense diagnostic for small windows; never used inside the training graph."""
+    from .gw_reference import GainSRSA as Reference
+    with torch.device("meta"):
+        oracle = Reference(z.shape[-1],layer.heads,layer.slots)
+    oracle.load_state_dict(layer.state_dict(), strict=True, assign=True)
+    result = oracle(z,previous,query,source)
+    if not diagnostics:
+        return result
+    info = layer.route_weights(z, source)
+    pi,nu = info["weights"], info["null"]
+    live = query.any(-1)[:,None,None].expand_as(nu)
+    def stats(v):
+        return _distribution(v[live])
+    active = info["gain"] > 0
+    den = pi.sum(-1)
+    mass = (pi @ source[:,None,None].to(pi.dtype))
+    prob = torch.cat((pi,nu[...,None]),-1)
+    costs = []
+    for w in info["iterations"]:
+        obj = .5*info["gamma"][None,:,:,None]*(w*(w @ info["gram"])).sum(-1)-(w*info["gain"]).sum(-1)
+        costs.append(stats(obj))
+    report = dict(eligible=stats(info["candidate_count"]),active=stats(active.sum(-1)),
+                  positive=stats((pi>0).sum(-1)),unused=stats(nu),all_rejected=stats(den==0),
+                  saturated=stats(nu==0),entropy_including_null=stats(-torch.special.xlogy(prob,prob).sum(-1)),
+                  trajectory_fraction=stats((mass>0).float().mean(-1)),objective=costs,
+                  gamma=info["gamma"].tolist(),threshold=info["threshold"].tolist(),
+                  temperature=info["temperature"].tolist(),
+                  valid_receivers=int(live.sum()),heads=layer.heads,slots=layer.slots)
+    if include_weights:
+        for key in ("weights","null","common_visible_count","pair_valid","candidate_count","score","gram"):
+            report[key] = info[key].tolist()
+    return result, report

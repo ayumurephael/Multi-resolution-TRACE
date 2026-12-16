@@ -115,6 +115,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--output",type=Path,required=True)
     p.add_argument("--device",default="cuda")
+    p.add_argument("--gain",action="store_true",help="Check initialized GW-SRSA when there is no checkpoint")
     p.add_argument("--checkpoint",type=Path)
     p.add_argument("--seed",type=int,default=20261126)
     p.add_argument("--draws",type=int,default=8)
@@ -132,7 +133,12 @@ def main():
         from .evaluation.inference import Predictor
         model=Predictor(args.checkpoint,"cpu").model
     else:
-        model=SRSA()
+        if args.gain:
+            from .config import GainMultiResolutionConfig
+            from .model import SRSAACER
+            model=SRSAACER(GainMultiResolutionConfig())
+        else:
+            model=SRSA()
     report = check_precision(model,args.device,seed=args.seed,draws=args.draws) if args.mode != "routes" else {}
     if args.mode != "precision":
         from .data import Corpus, build_index, collate

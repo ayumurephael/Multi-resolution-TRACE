@@ -69,6 +69,70 @@ def _suffix_possible(allowed,capacities):
     return all(put(k,[False]*len(slots)) for k in np.argsort(np.sum(allowed,axis=1),kind="stable"))
 
 
+
+def _weighted_placement(tasks, shapes, sizes, cards):
+    """Adapt the number of local microtasks, never the 24-window update.
+
+    Restrict each task by its measured envelope. Use a six-vertex matching
+    to reserve one compatible job per participating rank, preferring cheap
+    assignments on slower cards. Dispatch the remaining work by predicted
+    finish time. Placing the largest jobs first also leaves the shortest
+    task at each queue's synchronization point.
+    """
+    speeds = [c["train_speed"] for c in cards]
+    if any(not 0 < s <= 2 for s in speeds):
+        raise ValueError("invalid relative training speed")
+    def ok(r,job):
+        i,kind=job
+        t,n=shapes[i]
+        return any(t<=x and n<=y for x,y in cards[r]["limits"][kind])
+    def cost(job):
+        i,kind=job
+        t,n=shapes[i]
+        # Shape timing captures the large per-call launch floor missing in
+        # pure FLOP estimates. Masked/clean shares still use the work ledger.
+        key=f"{max(256, 1 << (t-1).bit_length())}:{n}"
+        estimate=cards[0]["joint_ms"].get(key)
+        if estimate is None:
+            raise RuntimeError(f"unmeasured geometry {key}")
+        if kind=="joint":
+            return estimate
+        return estimate * sizes[i][kind]/(sizes[i]["clean"]+sizes[i]["masked"])
+    jobs=sorted(tasks,key=cost,reverse=True)
+    eligible=[[r for r in range(6) if ok(r,job)] for job in jobs]
+    if any(not valid for valid in eligible):
+        return None
+    reserved={}
+    compatible=[[i for i in range(len(jobs)) if r in eligible[i]] for r in range(6)]
+    def match(r,visited):
+        # Prefer free tasks before attempting to displace previous matches.
+        choices=compatible[r]
+        if speeds[r] < .8:
+            choices=choices[::-1]
+        for pos in sorted(choices,key=reserved.__contains__):
+            if pos in visited:
+                continue
+            visited.add(pos)
+            if pos not in reserved or match(reserved[pos],visited):
+                reserved[pos]=r
+                return True
+        return False
+    if not all(match(r,set()) for r in sorted(range(6),key=lambda x:(len(compatible[x]),-speeds[x]))):
+        return None
+    groups=[[] for _ in range(6)]
+    loads=[0.]*6
+    for pos,r in reserved.items():
+        loads[r]+=cost(jobs[pos])/speeds[r]
+    for pos,job in enumerate(jobs):
+        r=reserved.get(pos)
+        if r is None:
+            effort=cost(job)
+            r=min(eligible[pos], key=lambda j:loads[j]+effort/speeds[j])
+            loads[r]+=effort/speeds[r]
+        groups[r].append(job)
+    return groups
+
+
 def make_plan(table,indices,cfg,cards):
     """Returns kind and six rows of (canonical slot, view); no input is dropped."""
     if len(indices)!=24 or len(cards)!=6:raise ValueError("expected 24 windows and 6 ranks")
@@ -78,6 +142,13 @@ def make_plan(table,indices,cfg,cards):
     order=sorted(range(24),key=lambda i:-sizes[i]["joint"])
     tasks=[(i,k) for i in order[:6] for k in ("clean","masked")]+[(i,"joint") for i in order[6:]]
     tasks.sort(key=lambda j:-sizes[j[0]][j[1]])
+    if "train_speed" in cards[0]:
+        plan=_weighted_placement(tasks,shapes,sizes,cards)
+        if plan is None:
+            plan=_weighted_placement([(i,"joint") for i in order],shapes,sizes,cards)
+        if plan is None:
+            raise RuntimeError("no measured assignment covering all six devices")
+        return "weighted",plan
     def permitted(r,task,fallback=False):
         i,k=task;t,n=shapes[i]
         bounds=cards[r]["limits"][k]

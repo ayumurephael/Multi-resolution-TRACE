@@ -11,7 +11,7 @@ from .data import collate
 from .view_receipt import audit_update, pack_receipt
 from .view_schedule import make_plan, policy_digest
 
-PHASES = ("joint", "mixed", "mixed-swap", "mixed-packed")
+PHASES = ("joint", "mixed", "mixed-swap", "mixed-packed","weighted")
 
 
 def read_policy(path):
@@ -77,10 +77,18 @@ def read_update(iterator, native_count, enabled):
         return "native", ["joint"] * native_count, [next(iterator) for _ in range(native_count)]
     first = next(iterator)
     phase = first[0]
-    tasks = [first] + [next(iterator) for _ in range(3 if phase == "joint" else 4)]
+    if isinstance(phase,(tuple,list)):
+        name,count=phase
+        if name!="weighted" or not 1<=count<=30:
+            raise ValueError("invalid weighted microtask queue")
+    else:
+        name,count=phase,4 if phase=="joint" else 5
+    tasks = [first] + [next(iterator) for _ in range(count-1)]
     if any(other != phase for other, _, _ in tasks):
         raise ValueError("loader crossed an update boundary")
-    return phase, [kind for _, kind, _ in tasks], [batch for _, _, batch in tasks]
+    if name=="weighted" and len({int(batch["ordinal"].item())//24 for _,_,batch in tasks})!=1:
+        raise ValueError("weighted loader crossed an update boundary")
+    return name, [kind for _, kind, _ in tasks], [batch for _, _, batch in tasks]
 
 
 class ViewLedger:
@@ -133,7 +141,7 @@ class ViewLedger:
                 phase, plan = make_plan(self.table, block, self.config, self.policy["cards"])
                 if any(seen_phase != phase for seen_phase,_ in turn):
                     raise ValueError("schedule changed between reading and checkpoint")
-                ids, addr = audit_update(start, block, plan, [seen for _,seen in turn])
+                ids, addr = audit_update(start, block, plan, [seen for _,seen in turn],weighted=phase=='weighted')
                 indices.append(ids)
                 addresses.append(addr)
                 phases.append(PHASES.index(phase))

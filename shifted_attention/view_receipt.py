@@ -21,17 +21,19 @@ def counters(kind,source_rows,channels,padded_rows,root_scalars,point_scalars,ma
         extra_tokenizer_forward_gemm_flops=int(kind=="masked")*f.get("native_tokenizer",f["tokenizer"]))
 
 
-def audit_update(start,indices,plan,rank_observations):
+def audit_update(start,indices,plan,rank_observations, *, weighted=False):
     """Validate actual loader visits. Entries are (ordinal,index,kind,stable mask digest).
 
-    The two addresses encode rank*5+local slot. In a joint task the same address
+    Version 1: rank*5+local slot. Phase 4: rank*32+local slot. In a joint task the same address
     covers both views; this ledger must not be decoded using a four-slot rank stride.
     """
     if start<0 or start%24 or len(indices)!=24 or len(plan)!=6 or len(rank_observations)!=6:
         raise ValueError("incomplete update")
     addresses=np.full((24,2),255,dtype=np.uint8);keys={}
     for rank,(scheduled,observed) in enumerate(zip(plan,rank_observations)):
-        if len(scheduled)!=len(observed) or len(scheduled) not in (4,5):raise ValueError("physical visit count differs")
+        valid=(1<=len(scheduled)<=30) if weighted else len(scheduled) in (4,5)
+        if len(scheduled)!=len(observed) or not valid:
+            raise ValueError("physical visit count differs")
         for pos,((slot,expected_kind),(ordinal,index,kind,mask_id)) in enumerate(zip(scheduled,observed)):
             if kind not in ("joint","clean","masked") or not 0<=slot<24 or ordinal!=start+slot or index!=indices[slot] or kind!=expected_kind:
                 raise ValueError("received window/ordinal/task differs from assignment")
@@ -43,7 +45,7 @@ def audit_update(start,indices,plan,rank_observations):
             roles=(0,1) if kind=="joint" else ((0,) if kind=="clean" else (1,))
             for role in roles:
                 if addresses[slot,role]!=255:raise ValueError("duplicate task for a canonical window")
-                addresses[slot,role]=rank*5+pos
+                addresses[slot,role]=rank*(32 if weighted else 5)+pos
     if len(keys)!=24 or np.any(addresses==255):raise ValueError("missing canonical window or task")
     return np.asarray(indices,dtype="<u4"),addresses
 
@@ -52,7 +54,13 @@ def pack_receipt(policy_hash,indices,addresses,phase_codes):
     idx=np.asarray(indices,dtype="<u4");addr=np.asarray(addresses,dtype=np.uint8);phase=np.asarray(phase_codes,dtype=np.uint8)
     if idx.ndim!=1 or len(idx)%24 or addr.shape!=(len(idx),2) or phase.shape!=(len(idx)//24,):
         raise ValueError("inconsistent receipt dimensions")
-    if not np.all(addr<30) or not np.all(phase<=3):raise ValueError("invalid slot address or dispatch identifier")
+    if not np.all(phase<=4):
+        raise ValueError("invalid dispatch identifier")
+    if np.any(phase==4):
+        if not np.all(phase==4) or not np.all((addr<192)&(addr%32<30)):
+            raise ValueError("invalid weighted address")
+    elif not np.all(addr<30):
+        raise ValueError("invalid slot address")
     h=hashlib.sha256()
     for block in (VERSION.encode(),policy_hash.encode(),idx.tobytes(),addr.tobytes(),phase.tobytes()):h.update(block)
     return dict(version=VERSION,policy=policy_hash,cursor=len(idx),indices=idx.copy(),addresses=addr.copy(),

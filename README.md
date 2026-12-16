@@ -1,4 +1,30 @@
-# Multi-resolution TRACE
+# Multi-resolution TRACE with Gain-Weighted Anti-Redundancy SRSA
+
+This branch implements `mr-trace-w256-atf-gw-srsa-fine-v2` with **33,161,345 trainable parameters**. The three internal temporal grids and ATF supply context to a single fine-grid anomaly decoder. The channel router performs three differentiable majorization updates with a gain-weighted diagonal metric, a shared source redundancy penalty and an unused-mass option. The lag reader consumes the resulting source mass. The model retains the three-round recurrent root-cause reader and the masked reconstruction training task.
+
+[Method](docs/gw-srsa/PAPER_METHOD.zh-CN.md) · [Router](docs/gw-srsa/IMPLEMENTATION_APPENDIX.zh-CN.md) · [Lag reader](docs/gw-srsa/LAG_KERNEL_APPENDIX.zh-CN.md) · [Integration](docs/gw-srsa/INTEGRATION_APPENDIX.zh-CN.md) · [Specification](docs/gw-srsa/spec.json)
+
+## Verify and launch v2
+
+Use the environment below with PyTorch, Triton, pytest and the replacement 2,016,000-window release. Run at the repository root. The node script expects the research platform environment, corpus and reader cache paths defined in [gw_node.sh](launch_trace/gw_node.sh). Set `TRACE_ENV` if the platform environment file has a different location. Use one fresh artifact directory per qualification.
+
+```bash
+python3 -m pytest -q tests/test_gain_*.py
+export EXPECTED_SHA="$(git rev-parse HEAD)"
+test "$EXPECTED_SHA" = "$(git ls-remote origin refs/heads/Gain-Weighted-Anti-Redundancy-SRSA | cut -f1)"
+export ARTIFACTS="/data1/$USER/2026-12-17/gw-srsa/$EXPECTED_SHA/fp32"
+bash launch_trace/gw_node.sh qualify
+# After successful qualification and inspection of the timing receipts
+bash launch_trace/gw_node.sh train
+```
+
+Six H100s run 24 global windows per update. Both views of every window are evaluated. The pilot runs 8 warm-up and 96 measured updates and times validation. Admission enforces a 48-hour forecast including the training margin and evaluation. Production starts from scratch with seed 17 for 30,000 steps. Use `resume` in place of `train` only with a matching recovery checkpoint. [Production settings](launch_trace/production.py) and [execution tiles](shifted_attention/train.py) are checked against the pilot. The CPU reference in [gw_reference.py](shifted_attention/gw_reference.py) is for small numerical checks. [gw_srsa.py](shifted_attention/gw_srsa.py), [gw_mm.py](shifted_attention/gw_mm.py) and [gw_lag.py](shifted_attention/gw_lag.py) implement the training path.
+
+---
+
+# Earlier release · Multi-resolution TRACE v1
+
+The instructions and counts below describe the original three-decoder baseline only.
 
 A joint offline anomaly detector and root-variable ranker built on [TRACE](https://github.com/ayumurephael/TRACE/tree/aaf1f755388514304378f97e0ef1f16b42a48daf). The full training model has **47,044,495 parameters**. No benchmark results or weights from earlier models are attributed to this model.
 

@@ -21,7 +21,7 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader
 
-from .config import ACERConfig, SlotACERConfig, TraceConfig, MultiResolutionConfig, config_from_checkpoint
+from .config import ACERConfig, SlotACERConfig, TraceConfig, MultiResolutionConfig, GainMultiResolutionConfig, config_from_checkpoint
 from .data import REPLACEMENT_EDITION
 from .rank_balance import RANK_BALANCE_VERSION, SHAPE_BALANCE_VERSION, rank_offsets
 from .data import Corpus, atomic_json, build_index, collate, consumption_order, production_edition, selection_subset, validation_halves, MODES
@@ -239,7 +239,8 @@ class RankIndices:
             if self.view_policy:
                 phase, plan = make_plan(self.records, block, self.config, self.view_policy["cards"])
                 for slot, kind in plan[self.rank]:
-                    yield pos+slot, int(block[slot]), kind, phase
+                    count = len(plan[self.rank])
+                    yield pos+slot, int(block[slot]), kind, ((phase,count) if phase=="weighted" else phase)
             elif self.balance:
                 offsets = rank_offsets(self.records, block, self.world, self.effective,
                                        config=self.config, microbatch=self.microbatch)[self.rank]
@@ -308,6 +309,14 @@ def execution_config(config, profile):
     """Select implementation tile sizes while keeping the saved training contract intact."""
     if profile == "recipe":
         return config
+    if profile == "gw-srsa-tiled-v2":
+        if not isinstance(config, GainMultiResolutionConfig):
+            raise ValueError("GW profile requires gain-weighted MR-TRACE")
+        return replace(config, channel_chunk_size=64,source_chunk_size=512,
+                       time_chunk_size=256,patch_chunk_size=64,
+                       lme_receivers=128,lme_sources=128,lme_positions=128)
+    if isinstance(config,GainMultiResolutionConfig):
+        raise ValueError("Legacy execution profile does not qualify GW-SRSA")
     if profile not in ("wide-tiles-v1", "adaptive-remat-v1", "adaptive-lag-v1") or config.system != "F":
         raise ValueError("wide and adaptive execution profiles support the full SRSA system F only")
     return replace(config, channel_chunk_size=64, source_chunk_size=512,
@@ -326,6 +335,8 @@ def run(args):
         dist.init_process_group("nccl" if device.type=="cuda" else "gloo",timeout=timedelta(hours=18))
     rank,world=rank_info()
     config = training_config(args)
+    if isinstance(config, GainMultiResolutionConfig):
+        torch.backends.cuda.matmul.allow_tf32=False
     multi_resolution = isinstance(config, MultiResolutionConfig)
     root_metric = "rca_bce" if multi_resolution else "rca_zlpr"
     plan = training_plan(args, world, config)
@@ -356,7 +367,8 @@ def run(args):
         if not args.fixture and isinstance(config, SlotACERConfig) and policy.get("normalization_mode") != config.normalization_mode:
             raise ValueError("View policy must qualify this ACER normalization mode")
         plan["view_policy"] = policy
-        plan["microtasks_per_rank"] = {"joint":4, "mixed":5}
+        plan["microtasks_per_rank"] = ({"weighted":"variable, >=1"} if isinstance(config,GainMultiResolutionConfig)
+                                       else {"joint":4,"mixed":5})
         if edition != REPLACEMENT_EDITION and not args.fixture:
             raise ValueError("view scheduling requires the replacement release")
         if plan["activation_extra_gib_by_rank"] != policy["activation_extra_gib"]:
@@ -393,7 +405,7 @@ def run(args):
                   steps=args.steps,global_batch=args.global_batch,warmup=args.warmup,interval=args.interval,
                   world=world,microbatch=args.microbatch,model_config=asdict(config),
                   normalization_version=NORMALIZATION_VERSION,mask_version=MASK_VERSION,
-                  loss_version=MR_LOSS_VERSION if multi_resolution else LOSS_VERSION,
+                  loss_version=getattr(config,"loss_version",MR_LOSS_VERSION if multi_resolution else LOSS_VERSION),
                   loss_weights=[1.0,1.0,float(config.aux_reconstruction)],
                   decoder_version=getattr(config,"decoder_version",DECODER_VERSION),
                   loss_denominators=["eligible_known_seen_channels" if multi_resolution else "root_windows",
@@ -425,6 +437,11 @@ def run(args):
         if not args.resume and probe_checkpoint is None:
             raise FileExistsError(f"{latest} exists; pass --resume")
         saved=torch.load(latest,map_location="cpu",weights_only=False)
+        if isinstance(config,GainMultiResolutionConfig) and policy and (
+                "view_receipt" not in saved or saved["versions"].get("git_commit") != versions()["git_commit"]
+                or saved["execution_model_config"] != asdict(runtime_config)
+                or saved.get("activation_extra_gib_by_rank")!=plan["activation_extra_gib_by_rank"]):
+            raise ValueError("GW training resume requires the same source, tiling, budgets and view receipt")
         expected_contract = native_contract if policy and "view_receipt" not in saved else contract
         check_checkpoint_contract(saved,expected_contract)
         if config_from_checkpoint(saved["model_config"]) != config:
@@ -630,7 +647,7 @@ def run(args):
                        checkpoint_kind="selection" if select_due else "recovery",
                        exposure=counts,contract=contract,consumed_indices=consumed,
                        reconstructed_prefix=reconstructed_prefix,resources=dict(meter.state))
-            if plan["execution_profile"] in ("adaptive-remat-v1","adaptive-lag-v1"):
+            if plan["execution_profile"] in ("adaptive-remat-v1","adaptive-lag-v1","gw-srsa-tiled-v2"):
                 state["activation_extra_gib_by_rank"]=plan["activation_extra_gib_by_rank"]
             if ledger and rank==0:
                 state["view_receipt"]=ledger.receipt(consumed)
@@ -696,7 +713,7 @@ def training_config(args):
     if architecture is None:
         config_class = modes[mode or SlotACERConfig.expected_mode]
     else:
-        classes = {c.expected_architecture:c for c in (ACERConfig,SlotACERConfig,TraceConfig,MultiResolutionConfig)}
+        classes = {c.expected_architecture:c for c in (ACERConfig,SlotACERConfig,TraceConfig,MultiResolutionConfig,GainMultiResolutionConfig)}
         config_class = classes[architecture]
         if mode is not None and mode != config_class.expected_mode:
             raise ValueError("normalization mode conflicts with requested architecture")
@@ -734,16 +751,16 @@ def training_plan(args, world, config):
     profile=getattr(args,"execution_profile","recipe")
     view_file=getattr(args,"view_policy",None)
     if view_file and (world!=6 or args.global_batch!=24 or args.microbatch!=1 or not args.balance_ranks
-                      or not config.aux_reconstruction or profile!="adaptive-lag-v1"):
-        raise ValueError("view policy requires adaptive-lag-v1, balanced 6 ranks, global 24, microbatch 1, reconstruction")
+                      or not config.aux_reconstruction or profile not in ("adaptive-lag-v1","gw-srsa-tiled-v2")):
+        raise ValueError("view policy requires adaptive-lag-v1 or gw-srsa-tiled-v2, balanced 6 ranks, global 24, microbatch 1, reconstruction")
     budgets=getattr(args,"activation_extra_gib",None)
     if budgets is None:
-        budgets=[6 if profile in ("adaptive-remat-v1","adaptive-lag-v1") else 0]
+        budgets=[6 if profile in ("adaptive-remat-v1","adaptive-lag-v1","gw-srsa-tiled-v2") else 0]
     if len(budgets)==1:
         budgets=budgets*world
     if len(budgets)!=world or any(type(x) is not int or x<0 for x in budgets):
         raise ValueError("provide one nonnegative activation budget or one per global rank")
-    if profile not in ("adaptive-remat-v1","adaptive-lag-v1") and any(budgets):
+    if profile not in ("adaptive-remat-v1","adaptive-lag-v1","gw-srsa-tiled-v2") and any(budgets):
         raise ValueError("activation budgets require an adaptive profile")
     return dict(architecture_id=config.architecture_id,system=args.system,world_size=world,steps=args.steps,
                 warmup_steps=args.warmup,global_batch=args.global_batch,microbatch=args.microbatch,
@@ -784,7 +801,7 @@ def main():
     p.add_argument("--device",default="cuda")
     p.add_argument("--channel-chunk",type=int)
     p.add_argument("--time-chunk",type=int)
-    p.add_argument("--execution-profile",choices=("recipe","wide-tiles-v1","adaptive-remat-v1","adaptive-lag-v1"),default="recipe",
+    p.add_argument("--execution-profile",choices=("recipe","wide-tiles-v1","adaptive-remat-v1","adaptive-lag-v1","gw-srsa-tiled-v2"),default="recipe",
                    help="Select execution tiles and activation recomputation independently of the training contract.")
     p.add_argument("--view-policy",type=Path,help="Qualified per-rank view envelopes and allocator caps.")
     p.add_argument("--throughput-updates",type=int,default=0,
@@ -795,7 +812,7 @@ def main():
                    help="Spare-memory tier beyond full rematerialization, one shared value or one per global rank.")
     p.add_argument("--system",choices=["F"],default="F")
     p.add_argument("--architecture-id",choices=(ACERConfig.expected_architecture,SlotACERConfig.expected_architecture,
-                                               TraceConfig.expected_architecture,MultiResolutionConfig.expected_architecture))
+                                               TraceConfig.expected_architecture,MultiResolutionConfig.expected_architecture,GainMultiResolutionConfig.expected_architecture))
     p.add_argument("--fusion-mode",choices=("split","common","none"))
     p.add_argument("--gru-precision",choices=("fp32","bf16_matmul_fp32_state"))
     p.add_argument("--normalization-mode",choices=(SlotACERConfig.expected_mode, ACERConfig.expected_mode),

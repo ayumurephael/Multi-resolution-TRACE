@@ -1,7 +1,8 @@
 """Launch from the exact published commit. Each probe starts from step zero in a fresh output."""
 import argparse, json, math, os, subprocess, sys
 from pathlib import Path
-from shifted_attention.config import MultiResolutionConfig, TraceConfig
+from shifted_attention.config import MultiResolutionConfig, TraceConfig, GainMultiResolutionConfig
+from dataclasses import asdict
 
 RECIPE=["--architecture-id","srsa-acer-gru-w256-v1","--normalization-mode","slot_channel_time","--system","F","--stream-width","256","--seed","17","--steps","30000","--warmup","3000",
         "--global-batch","24","--microbatch","1","--eval-batch","1","--workers","1","--interval","8000",
@@ -12,6 +13,11 @@ RECIPE=["--architecture-id","srsa-acer-gru-w256-v1","--normalization-mode","slot
 MR_RECIPE = ["--architecture-id", MultiResolutionConfig.expected_architecture,
              "--fusion-mode", "split", *RECIPE[2:]]
 
+GAIN = GainMultiResolutionConfig.expected_architecture
+PROFILE = "gw-srsa-tiled-v2"
+GAIN_RECIPE = ["--architecture-id", GAIN, "--fusion-mode", "split", *RECIPE[2:-1], PROFILE]
+
+
 def admission(receipt,sha,validation):
     if receipt["measured_updates"]<50 or receipt["warmup_updates"]<5:
         raise ValueError("need at least 50 measured updates after five warmup")
@@ -19,7 +25,30 @@ def admission(receipt,sha,validation):
     if {r["rank"] for r in rows}!=set(range(6)) or len(rows)!=6 or any(r["git_commit"]!=sha for r in rows):
         raise ValueError("six distinct ranks must probe the production commit")
     dt=receipt["mean_seconds_per_update"]
-    if validation.get("architecture_id")==MultiResolutionConfig.expected_architecture:
+    gain=validation.get("architecture_id")==GAIN
+    if gain:
+        if (receipt.get("profile")!=PROFILE or validation.get("execution_profile")!=PROFILE
+                or receipt["last_measured_step"]!=receipt["measured_updates"]+receipt["warmup_updates"]
+                or receipt["first_measured_step"]!=receipt["warmup_updates"]+1):
+            raise ValueError("GW profile or measured steps disagree")
+        if any(r["tf32"] or "GPU-"+r["uuid"].lower().removeprefix("gpu-")!=validation["uuids"][r["rank"]]
+               or any(not math.isfinite(x) or x<=0 for x in r["step_wall_seconds"]) for r in rows):
+            raise ValueError("GPU identity, timing or precision disagreement")
+        # Every timed update consumes exactly one clean and one masked view
+        # per raw window. Per-GPU microtask counts may differ.
+        from collections import Counter
+        counted=Counter()
+        for r in rows:
+            for v in r["views"]:
+                if v["kind"] not in ("joint","clean","masked"):
+                    raise ValueError("unrecognized timing view")
+                for k in ("clean","masked"):
+                    if v["kind"] in ("joint",k):
+                        counted[v["step"],k]+=1
+        wanted={(step,k):24 for step in range(receipt["first_measured_step"],receipt["last_measured_step"]+1)
+                for k in ("clean","masked")}
+        if counted!=wanted:raise ValueError("timing dropped or repeated clean/masked views")
+    if gain or validation.get("architecture_id")==MultiResolutionConfig.expected_architecture:
         if (receipt["warmup_updates"] < 8 or receipt["measured_updates"] < 96
                 or receipt["start_step"] != 0 or receipt["cursor"] != 24*receipt["last_measured_step"]):
             raise ValueError("MR-TRACE requires 8+96 complete updates or more, from initialization")
@@ -37,10 +66,11 @@ def admission(receipt,sha,validation):
         raise ValueError("missing measured evaluation and checkpoint budget for this version")
     training = dt * 30000 / 3600
     forecast = training * 1.10 + extra
-    if forecast > 72:
-        raise RuntimeError(f"72h admission FAILED: {forecast:.2f}h with {dt:.4f}s/update, {extra:.2f}h overhead budget")
+    limit=48 if gain else 72
+    if forecast > limit:
+        raise RuntimeError(f"{limit}h admission FAILED: {forecast:.2f}h with {dt:.4f}s/update, {extra:.2f}h overhead budget")
     return {"mean_seconds_per_step":dt,"pure_training_hours":training,"overhead_budget_hours":extra,
-            "throughput_margin_fraction":.10,"conservative_hours":forecast}
+            "throughput_margin_fraction":.10,"conservative_hours":forecast,"limit_hours":limit}
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("mode",choices=["probe","train","resume"])
@@ -53,12 +83,18 @@ def main():
     head=subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip()
     if head!=args.sha or subprocess.check_output(["git","status","--porcelain","--untracked-files=no"],text=True).strip():raise RuntimeError("dirty or wrong deployment SHA")
     policy=json.loads(args.policy.read_text())
-    mr=policy["architecture_id"]==MultiResolutionConfig.expected_architecture
+    gain=policy["architecture_id"]==GAIN
+    mr=gain or policy["architecture_id"]==MultiResolutionConfig.expected_architecture
     if policy["sha"]!=head or (not mr and policy["architecture_id"]!=TraceConfig.expected_architecture) or policy.get("normalization_mode")!="slot_channel_time" or len(policy["stress"])!=6:
         raise ValueError("admission geometry receipt differs from source or device count")
     if mr and (policy.get("fusion_mode")!="split" or policy["gru_precision"]!="fp32"):
         raise ValueError("MR-TRACE production requires independent gates and FP32 GRU")
-    recipe=MR_RECIPE if mr else RECIPE
+    recipe=GAIN_RECIPE if gain else MR_RECIPE if mr else RECIPE
+    if gain and (policy.get("execution_profile")!=PROFILE
+                 or min(policy["schedule"]["min_tasks"])<1
+                 or policy["schedule"]["canonical_sha256"]!="bb264ad0f95454cd56e5dede029b217f2d29caa36adc2d1829d61240f088849d"
+                 or len(set(c["device_uuid"] for c in policy["cards"]))!=6):
+        raise ValueError("unqualified gain-weighted workload")
     if policy["schedule"]["updates"] != 30000 or policy["schedule"]["windows"] != 720000 or policy["eval_batch"] != 1:
         raise ValueError("policy lacks complete seed-17/30k shape coverage")
     if os.getenv("GRU_PRECISION", policy["gru_precision"]) != policy["gru_precision"]:
@@ -89,11 +125,26 @@ def main():
             if not result["passed"] or result.get("normalization_mode") != "slot_channel_time":
                 raise ValueError(f"Missing dual-axis qualification in {path}")
         validation = json.loads((qroot/"validation-timing.json").read_text())
+        if gain:
+            from shifted_attention.train import execution_config
+            cfg=GainMultiResolutionConfig()
+            if (measured["model_config"]!=asdict(cfg)
+                    or measured.get("execution_model_config")!=asdict(execution_config(cfg,PROFILE))
+                    or measured["execution_profile"]!=PROFILE
+                    or measured["warmup_steps"]!=3000 or measured["checkpoint_interval"]!=8000
+                    or measured["recovery_interval"]!=1000 or measured.get("selection_windows") is not None
+                    or measured.get("defer_final_evaluation") or not measured["balance_ranks"]
+                    or measured["activation_extra_gib_by_rank"]!=policy["activation_extra_gib"]
+                    or probe_run["contract"]["loss_version"]!=cfg.loss_version
+                    or probe_run["contract"]["dataset"][0]!=policy["train_manifest"]
+                    or probe_run["contract"]["dataset"][1]!=validation["validation_manifest"]
+                    or probe_run["versions"]["git_commit"]!=head):
+                raise ValueError("unmatched GW-SRSA recipe, architecture or execution profile")
         if mr and (validation.get("fusion_mode")!="split" or measured["model_config"].get("fusion_mode")!="split"
                    or measured["model_config"].get("token_input_features")!=32
                    or probe_run["contract"]["loss_denominators"][0]!="eligible_known_seen_channels"
                    or probe_run["contract"]["seed"] != 17 or measured["microbatch"]!=1
-                   or probe_run["model_parameters"] != 47_044_495):
+                   or probe_run["model_parameters"] != (33_161_345 if gain else 47_044_495)):
             raise ValueError("stale MR-TRACE workload or training contract")
         if (validation.get("gru_precision") != policy["gru_precision"] or validation.get("uuids") != [c["device_uuid"] for c in policy["cards"]]
                 or validation.get("world_size") != 6 or validation.get("eval_batch") != 1

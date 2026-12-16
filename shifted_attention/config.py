@@ -208,7 +208,66 @@ class MultiResolutionConfig(TraceConfig):
             raise ValueError("Incompatible multiresolution tokenizer or fusion mode")
 
 
+@dataclass(frozen=True)
+class GainMultiResolutionConfig(MultiResolutionConfig):
+    """Three encodings, two-stage feature fusion and a single fine point decoder."""
+    expected_architecture: ClassVar[str] = "mr-trace-w256-atf-gw-srsa-fine-v2"
+    architecture_id: str = expected_architecture
+    route_version: str = "gain-weighted-mm3-v1"
+    point_head_version: str = "native-fine-only-v1"
+    loss_version: str = "mr-fine-root-bce-point-bce-mask-mse-v2"
+    min_norm: float = 1e-6
+    initial_threshold: float = -0.2
+    gamma_floor: float = 1e-4
+    initial_gamma: float = 1.
+    mm_steps: int = 3
+    eps_mm: float = 1e-6
+    trajectory_eps: float = 1e-6
+    source_chunk_size: int = 128
+    lme_receivers: int = 16
+    lme_sources: int = 32
+    lme_positions: int = 64
+    allow_test_fixture: bool = False
+
+    def __post_init__(self):
+        super().__post_init__()
+        for name in ("route_version", "point_head_version", "loss_version", "min_norm",
+                     "initial_threshold", "gamma_floor", "initial_gamma", "mm_steps",
+                     "eps_mm", "trajectory_eps", "tau_min", "lag_radius", "route_slots",
+                     "acer_radius", "gru_precision", "fusion_mode", "pool_inverse_temperature"):
+            value, default = getattr(self, name), getattr(GainMultiResolutionConfig, name)
+            if type(value) is not type(default) or value != default:
+                raise ValueError(f"GW-SRSA requires {name}={default}")
+        if any(type(x) is not int or x <= 0 for x in
+               (self.lme_receivers, self.lme_sources, self.lme_positions)):
+            raise ValueError("Invalid GW-SRSA LME tile")
+        if any(type(x) is not bool for x in (self.allow_test_fixture, self.aux_reconstruction,
+                                             self.checkpoint_blocks, self.checkpoint_decoder)):
+            raise ValueError("Expected boolean execution and training flags")
+        if type(self.gru_hidden_size) is not int or self.route_dim != self.stream_width // self.relation_heads:
+            raise ValueError("GW-SRSA requires matching per-head route and evidence widths")
+        geometry = (self.blocks, self.stream_width, self.temporal_heads, self.relation_heads, self.readout_heads)
+        if not self.allow_test_fixture and geometry != (8, 256, 8, 8, 8):
+            raise ValueError("GW-SRSA production requires eight 256-wide blocks and eight heads")
+
+    @classmethod
+    def fixture(cls):
+        return cls(stream_width=16, temporal_heads=2, relation_heads=2, readout_heads=2,
+                   route_dim=8, blocks=1, patch_chunk_size=2, allow_test_fixture=True)
+
+    @classmethod
+    def from_checkpoint(cls, config):
+        if not isinstance(config, dict) or type(config.get("gru_hidden_size")) is not int:
+            raise ValueError("GW-SRSA checkpoints must declare their GRU width")
+        extra = config.keys() - asdict(cls()).keys()
+        if extra:
+            raise ValueError(f"Unknown GW-SRSA configuration keys: {sorted(extra)}")
+        return super().from_checkpoint(config)
+
+
 def config_from_checkpoint(data):
+    if isinstance(data, dict) and data.get("architecture_id") == GainMultiResolutionConfig.expected_architecture:
+        return GainMultiResolutionConfig.from_checkpoint(data)
     if isinstance(data, dict) and data.get("architecture_id") == MultiResolutionConfig.expected_architecture:
         if data.get("gru_hidden_size") is None:
             raise ValueError("Multi-resolution TRACE checkpoints must declare the GRU hidden size")

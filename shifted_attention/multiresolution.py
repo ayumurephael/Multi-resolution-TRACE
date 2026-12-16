@@ -152,15 +152,19 @@ class StreamGate(nn.Module):
 
 
 class Fusion(nn.Module):
-    def __init__(self, width, mode):
+    def __init__(self, width, mode, *, fine_only=False):
         super().__init__()
         self.raw = nn.ParameterDict({str(d):nn.Parameter(torch.zeros(d,1)) for d in SCALES[1:]})
         self.mode = mode
+        self.fine_only = fine_only
         self.layers = nn.ModuleList()
         if mode != "none":
-            for ds in (SCALES[:2], SCALES):
+            for stage, ds in enumerate((SCALES[:2], SCALES)):
+                # Keep the 8x target in the first snapshot. The second snapshot
+                # needs all three *sources*, but only the native target for v2.
+                targets = (1,) if fine_only and stage == 1 else ds
                 self.layers.append(nn.ModuleDict({
-                    str(d):nn.ModuleList(StreamGate(ds,d,width) for _ in range(2)) for d in ds
+                    str(d):nn.ModuleList(StreamGate(ds,d,width) for _ in range(2)) for d in targets
                 }))
 
     def _fuse(self, gates, masks, plans, *features):
@@ -179,9 +183,10 @@ class Fusion(nn.Module):
     def forward(self, features, masks, clocks, rows, run, remat, root_only):
         if self.mode == "none":
             return features
-        plans = {(s,d):brackets(clocks[s],rows[s],clocks[d]) for s,d in ((8,1),(32,1),(32,8))}
+        edges = ((8,1),(32,1)) if self.fine_only or root_only else ((8,1),(32,1),(32,8))
+        plans = {(s,d):brackets(clocks[s],rows[s],clocks[d]) for s,d in edges}
         for stage, layer in enumerate(self.layers):
-            updated = dict(features)
+            updated = {} if self.fine_only and stage == 1 else dict(features)
             for key,gates in layer.items():
                 if root_only and stage == 1 and key != '1':
                     continue
@@ -265,6 +270,8 @@ def forward(net,values,observed,time,channel_valid,row_valid,reconstruction_mask
             reconstruction_only,tasks):
     if tasks not in ("both","rca","tsad"):
         raise ValueError("Unknown tasks")
+    if tasks != "tsad" and not hasattr(net, "acer_q"):
+        raise ValueError("TSAD-only release does not contain a localizer")
     if reconstruction_only and reconstruction_mask is None:
         raise ValueError("Missing reconstruction mask")
     if reconstruction_mask is not None and not net.config.aux_reconstruction:
@@ -277,7 +284,8 @@ def forward(net,values,observed,time,channel_valid,row_valid,reconstruction_mask
         for d in SCALES:
             tok,m,obs[d],_,t,rm = native if d==1 else tokenize_at(net,x,seen,clock,rows,d)
             masks[d] = m
-            points[d] = (t,rm)
+            if not net.atf.fine_only:
+                points[d] = (t,rm)
             clocks[d],valid_clocks[d] = centers(clock,rows,d*net.config.patch_width)
             features[d] = net.encode(tok,m,m)
         remat = activation_policy(net.config,*masks[1].shape,net.activation_extra_gib).decoder
@@ -287,7 +295,12 @@ def forward(net,values,observed,time,channel_valid,row_valid,reconstruction_mask
         if tasks != "tsad":
             out["root_logits"],out["root_valid"] = net.root_from_evidence(
                 enhanced[1],E,masks[1],remat)
-        if tasks != "rca":
+        if tasks != "rca" and net.atf.fine_only:
+            # Keep the raw fine logit. Only the external full-file scorer applies
+            # Softplus, after overlapping-window averaging and interpolation.
+            out["anomaly_logits"] = fine[:, :values.shape[1]]
+            out["anomaly_valid"] = seen.any(1)
+        elif tasks != "rca":
             native_ok = seen.any(1)
             logits, supports = [fine[:,:values.shape[1]]], [native_ok]
             for d in SCALES[1:]:

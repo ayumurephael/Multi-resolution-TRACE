@@ -283,16 +283,20 @@ def validation_shards(table, order, cards, config=None):
     from .profiling import forward_flops
     from .config import TraceConfig
     cfg=config if config is not None else TraceConfig()
-    costs=[forward_flops(cfg,1,int(t),int(n))['total'] for t,n in distinct]
+    speeds=[card.get("eval_speed",1.) for card in cards]
+    if "eval_ms" in cards[0]:
+        costs=[cards[0]["eval_ms"][f"{max(256,1 << (int(t)-1).bit_length())}:{int(n)}"] for t,n in distinct]
+    else:
+        costs=[forward_flops(cfg,1,int(t),int(n))['total'] for t,n in distinct]
     # Place scarce/heavy shapes first. Keep the original order within each rank.
     loads=[0]*len(cards)
     dest=np.empty(len(order),dtype=np.int32)
     groups=np.split(np.argsort(inverse,kind="stable"),np.bincount(inverse).cumsum()[:-1])
     for shape in sorted(range(len(distinct)),key=lambda k:(len(eligible[k]),-costs[k])):
         for pos in groups[shape]:
-            r=min(eligible[shape],key=loads.__getitem__)
+            r=min(eligible[shape],key=lambda i:loads[i]+costs[shape]/speeds[i])
             dest[pos]=r
-            loads[r]+=costs[shape]
+            loads[r]+=costs[shape]/speeds[r]
     return [order[dest==rank] for rank in range(len(cards))]
 
 

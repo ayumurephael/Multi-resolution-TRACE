@@ -14,6 +14,7 @@ import pandas as pd
 import torch
 
 from .assets import TSB_REV, digest, save_json
+from ..config import GainMultiResolutionConfig
 from .softplus import GRIDS, WINDOW_SIZE, STEP_SIZE
 from .tsad import TSB_METRICS, inventory, backend, summarize
 
@@ -100,7 +101,8 @@ def run_grid(args, predictor, grid):
                     hardware=torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
                     torch=str(torch.__version__), numpy=np.__version__, pandas=pd.__version__,
                     metric_commit=TSB_REV, metric_engine="official", code_sha256=_code_hash(),
-                    protocol="tsb", protocol_version="tsb-ad-m-mean-softplus-mr-logit-v1",
+                    protocol="tsb", protocol_version=("tsb-ad-m-six-softplus-native-fine-v2"
+                        if isinstance(config, GainMultiResolutionConfig) else "tsb-ad-m-mean-softplus-mr-logit-v1"),
                     grid=grid, outer_scales=list(GRIDS[grid]), internal_scales=[1, 8, 32] if predictor.is_mr else [1],
                     width=WINDOW_SIZE, stride=STEP_SIZE, normalization="window-median-iqr-linear-clip30",
                     aggregation="mean-overlap-logits/center-interpolation/softplus/mean-grids",

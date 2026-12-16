@@ -1,7 +1,7 @@
 """External retrospective scoring compatible with SRSA's six-grid Softplus protocol.
 
-The model always processes one *complete* view window. For MR-TRACE it internally
-pools three resolutions and returns an equivalent logit for every row of that window.
+The model processes each complete view window. GW-SRSA returns its raw fine
+logit after three-resolution feature fusion. MR-TRACE v1 returns a pooled logit.
 """
 import numpy as np
 import torch
@@ -105,7 +105,8 @@ class SixScaleSoftplus:
         return mean, counts
 
     @torch.inference_mode()
-    def score_with_coverage(self, observations):
+    def score_with_coverage(self, observations, *, on_grid=None):
+        """Optionally observe each grid after interpolation, before final masking."""
         x = np.asarray(observations, dtype=np.float32)
         if x.ndim == 1:
             x = x[:, None]
@@ -118,7 +119,11 @@ class SixScaleSoftplus:
             logits, counts = self._view_logits(view)
             if r == 1:
                 native_counts = counts
-            total += np.logaddexp(0., np.interp(clock, centers, logits))
+            aligned = np.interp(clock, centers, logits)
+            positive = np.logaddexp(0., aligned)
+            total += positive
+            if on_grid is not None:
+                on_grid(r, centers, logits, counts, aligned, positive)
         return np.where(native_counts > 0, total / len(self.resolutions), 0.), native_counts
 
     def decision_function(self, observations):

@@ -12,7 +12,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
-from shifted_attention.config import TraceConfig, MultiResolutionConfig
+from shifted_attention.config import TraceConfig, MultiResolutionConfig, GainMultiResolutionConfig
 from shifted_attention.data import Corpus, atomic_json, validation_halves
 from shifted_attention.model import SRSAACER
 from shifted_attention.train import execution_config
@@ -37,6 +37,11 @@ def main():
     policy = json.loads(args.policy.read_text())
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     cls = MultiResolutionConfig if policy["architecture_id"]==MultiResolutionConfig.expected_architecture else TraceConfig
+    gain=policy["architecture_id"]==GainMultiResolutionConfig.expected_architecture
+    if gain:
+        cls=GainMultiResolutionConfig
+        torch.backends.cuda.matmul.allow_tf32=False
+    profile="gw-srsa-tiled-v2" if gain else "adaptive-lag-v1"
     cfg = cls(gru_precision=policy["gru_precision"])
     if (dist.get_world_size() != 6 or policy["sha"] != sha
             or policy["architecture_id"] != cfg.architecture_id
@@ -49,7 +54,7 @@ def main():
     torch.cuda.set_per_process_memory_fraction(policy["allocator_caps_gib"][rank] * 2**30 / props.total_memory,
                                                device)
     torch.manual_seed(17)
-    model = SRSAACER(execution_config(cfg, "adaptive-lag-v1"), execution_profile="adaptive-lag-v1",
+    model = SRSAACER(execution_config(cfg, profile), execution_profile=profile,
                      activation_extra_gib=policy["activation_extra_gib"][rank]).to(device).eval()
     corpus = Corpus(args.dataset / "validation")
     select, calibrate = validation_halves(corpus.table)
@@ -94,7 +99,7 @@ def main():
         overhead = (warmup["seconds"] + 5 * selection["budget_seconds"] + test["budget_seconds"]
                     + 30 * 1.25 * checkpoint["seconds"] + 600) / 3600
         if rank == 0:
-            atomic_json(args.output, dict(sha=sha, normalization_mode=cfg.normalization_mode,
+            atomic_json(args.output, dict(sha=sha, execution_profile=profile, normalization_mode=cfg.normalization_mode,
                         architecture_id=cfg.architecture_id, fusion_mode=getattr(cfg, "fusion_mode", None),
                         uuids=[c["device_uuid"] for c in policy["cards"]],
                         validation_manifest=corpus.meta["manifest_sha256"], seed=17, world_size=6,

@@ -14,7 +14,7 @@ import torch
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 
-from .config import SlotACERConfig, TraceConfig, MultiResolutionConfig
+from .config import SlotACERConfig, TraceConfig, MultiResolutionConfig, GainMultiResolutionConfig
 from .model import SRSAACER
 from .train import diagnostic_counts, masks, reconstruction_coordinates, scaled_loss, task_weights
 from .data import atomic_json
@@ -97,21 +97,28 @@ def main():
     import os
     p=argparse.ArgumentParser(description=__doc__);p.add_argument("--output",type=Path,required=True)
     p.add_argument("--architecture-id",choices=(SlotACERConfig.expected_architecture,TraceConfig.expected_architecture,
-                                               MultiResolutionConfig.expected_architecture),
+                                               MultiResolutionConfig.expected_architecture,GainMultiResolutionConfig.expected_architecture),
                    default=SlotACERConfig.expected_architecture)
     p.add_argument("--gru-precision",choices=('fp32','bf16_matmul_fp32_state'),default='fp32')
     args=p.parse_args()
+    if args.architecture_id == GainMultiResolutionConfig.expected_architecture:
+        torch.backends.cuda.matmul.allow_tf32=False
     local=int(os.environ["LOCAL_RANK"]);device=torch.device("cuda",local)
     torch.cuda.set_device(device);dist.init_process_group("nccl")
     rank=dist.get_rank(); world=dist.get_world_size()
     if world!=6:raise RuntimeError("six ranks required")
-    trace_cls = MultiResolutionConfig if args.architecture_id==MultiResolutionConfig.expected_architecture else TraceConfig
+    trace_cls = {cls.expected_architecture:cls for cls in (MultiResolutionConfig, GainMultiResolutionConfig)}.get(args.architecture_id,TraceConfig)
     cfg=(replace(trace_cls.fixture(),stream_width=64,route_dim=32,gru_hidden_size=None,gru_precision=args.gru_precision)
          if args.architecture_id==trace_cls.expected_architecture else
          replace(SlotACERConfig.fixture(),stream_width=64,route_dim=32))
     torch.manual_seed(101);net=DDP(SRSAACER(cfg).to(device),device_ids=[local],broadcast_buffers=False)
     reference=deepcopy(net.module) if rank==0 else None
-    ids=list(range(rank,24,6)); opt=torch.optim.AdamW(net.module.decay_parameter_groups(.05),lr=3e-4,betas=(.9,.95))
+    ids=list(range(rank,24,6))
+    if isinstance(cfg,GainMultiResolutionConfig):
+        # Unequal no_sync counts must preserve the global loss denominators.
+        bounds=(0,4,6,11,16,21,24)
+        ids=list(range(bounds[rank], bounds[rank+1]))
+    opt=torch.optim.AdamW(net.module.decay_parameter_groups(.05),lr=3e-4,betas=(.9,.95))
     counts=perform(net,ids,1,device,world,True,True)
     report={"architecture_id":cfg.architecture_id,"normalization_mode":cfg.normalization_mode,"world":world,"global_batch":24,"width":64,"blocks":1,"backend":"nccl",
             "precision":"bf16-matmul-fp32-state","task_counts":counts}

@@ -8,7 +8,7 @@ from time import perf_counter
 import numpy as np
 import torch
 
-from .config import ACERConfig, SlotACERConfig, TraceConfig, MultiResolutionConfig, config_from_checkpoint
+from .config import ACERConfig, SlotACERConfig, TraceConfig, MultiResolutionConfig, GainMultiResolutionConfig, config_from_checkpoint
 from .data import Corpus, atomic_json, build_index, collate
 from .model import SRSAACER
 
@@ -38,7 +38,14 @@ def forward_flops(cfg, batch, rows, channels, selected_patches=0):
             relation += 4*tokens*s*k*h*dr
         read_slots = 1 if cfg.merge_slots else k
         relation += 2*b*k*h*dr*n*n*p + 4*b*k*n*n*p*s + 4*b*read_slots*n*p*p*s
-    stack = cfg.blocks*(time_and_ffn + relation)
+    # Gram, visible mass and UG + two nonzero PiG products. Existing
+    # scores, virtual KV and lag payload are already charged above.
+    gain = isinstance(cfg,GainMultiResolutionConfig)
+    def routed_cost(patches):
+        if not gain or n == 1:
+            return 0
+        return 2*b*k*h*n*n*cfg.blocks*((dr+1)*patches + 3*n)
+    stack = routed_cost(p) + cfg.blocks*(time_and_ffn + relation)
     m, seeds = cfg.root_seeds, cfg.point_seeds
     if cfg.is_trace:
         point = 2*tokens*w*d*d + b*p*w*(mha(seeds,n)+16*seeds*d*d+corrected(seeds*d,d)+2*d)
@@ -75,13 +82,17 @@ def forward_flops(cfg, batch, rows, channels, selected_patches=0):
             view = forward_flops(legacy,b,(rows+scale-1)//scale,n)
             tokenizer += b*n*patch_counts[scale]*corrected(cfg.token_input_features,s)
             stack += view["encoder"]
-            point += view["point_readout"]
+            if gain:
+                stack += routed_cost(patch_counts[scale])
+            else:
+                point += view["point_readout"]
         if cfg.fusion_mode != "none":
             for sources in ((1,8),(1,8,32)):
                 count = len(sources)
                 # Two streams, two FLOPs per MAC. Every target sees m-1
                 # non-self maps plus a separate m*s -> 64 -> m gate.
-                target_tokens = b*n*sum(patch_counts[r] for r in sources)
+                targets = (1,) if gain and count==3 else sources
+                target_tokens = b*n*sum(patch_counts[r] for r in targets)
                 fusion += 4*target_tokens*((count-1)*s*s + count*s*64 + count*64)
     supervised = tokenizer + stack + root + point + fusion
     result = dict(tokenizer=tokenizer, encoder=stack, root_readout=root, point_readout=point,
@@ -106,6 +117,10 @@ def forward_flops(cfg, batch, rows, channels, selected_patches=0):
     if isinstance(cfg,MultiResolutionConfig):
         result.update(native_tokenizer=native_tokenizer, atf_projection_and_gate=fusion,
                       clean_patch_count=sum(patch_counts.values()), native_patch_count=p)
+    if gain:
+        result.update(gw_extra_clean=sum(map(routed_cost,patch_counts.values())),
+                      gw_extra_masked=routed_cost(p) if cfg.aux_reconstruction else 0,
+                      gw_mm_per_scale=0 if n==1 else 6*b*k*h*n**3*cfg.blocks)
     return result
 
 
@@ -183,14 +198,14 @@ def main():
     p.add_argument("--windows",type=int,default=200)
     p.add_argument("--checkpoint",type=Path)
     p.add_argument("--architecture-id",choices=(SlotACERConfig.expected_architecture,TraceConfig.expected_architecture,
-                                                MultiResolutionConfig.expected_architecture))
+                                                MultiResolutionConfig.expected_architecture,GainMultiResolutionConfig.expected_architecture))
     p.add_argument("--system", choices=("F","B","A","H192","H512","Kmerge"), default="F")
     p.add_argument("--stream-width", type=int, help="Profile an untrained preset at this stream width.")
     args=p.parse_args()
     device=torch.device(args.device)
     if args.checkpoint is not None and args.stream_width is not None:
         p.error("--checkpoint sets the architecture; omit --stream-width")
-    cls=next((c for c in (TraceConfig,MultiResolutionConfig) if c.expected_architecture==args.architecture_id),SlotACERConfig)
+    cls=next((c for c in (TraceConfig,MultiResolutionConfig,GainMultiResolutionConfig) if c.expected_architecture==args.architecture_id),SlotACERConfig)
     cfg=cls.for_system(args.system, stream_width=args.stream_width)
     saved=None
     if args.checkpoint is not None:

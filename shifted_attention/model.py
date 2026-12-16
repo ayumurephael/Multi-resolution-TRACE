@@ -9,7 +9,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from .attention import MultiHeadAttention, ShiftedChannelAttention, StateLinear, masked_rows
-from .config import ModelConfig, ACERConfig, SlotACERConfig
+from .config import ModelConfig, ACERConfig, SlotACERConfig, GainMultiResolutionConfig
 from .srsa import SoftRoutedChannelAttention
 from .activation_policy import activation_policy
 
@@ -64,8 +64,14 @@ class DualStreamBlock(nn.Module):
         self.time_attention = MultiHeadAttention(s, cfg.temporal_heads,
                                                  gauge_fix_key_bias=isinstance(cfg, ACERConfig))
         self.channel_norm = nn.LayerNorm(s)
-        self.channel_attention = (ShiftedChannelAttention(cfg) if cfg.shifted_control
-                                  else SoftRoutedChannelAttention(cfg, use_lag_vjp=use_lag_vjp))
+        if isinstance(cfg, GainMultiResolutionConfig):
+            from .gw_srsa import GainSRSA
+            self.channel_attention = GainSRSA(cfg, use_lag_vjp=use_lag_vjp)
+        elif cfg.shifted_control:
+            self.channel_attention = ShiftedChannelAttention(cfg)
+        else:
+            self.channel_attention = SoftRoutedChannelAttention(cfg, use_lag_vjp=use_lag_vjp)
+        self.shifted_control = cfg.shifted_control
         self.t_ff_norm = nn.LayerNorm(s)
         self.c_ff_norm = nn.LayerNorm(s, bias=False)
         self.t_ff = feed_forward(s)
@@ -78,9 +84,8 @@ class DualStreamBlock(nn.Module):
         context = self.time_attention(time_input, time_input, source, query)
         a = masked_rows(temporal + context.reshape_as(temporal), query_valid)
         args = (self.channel_norm(a), relational, query_valid, source_visible)
-        evidence = (self.channel_attention(*args, tile_remat=tile_remat)
-                    if isinstance(self.channel_attention, SoftRoutedChannelAttention)
-                    else self.channel_attention(*args))
+        evidence = (self.channel_attention(*args) if self.shifted_control else
+                    self.channel_attention(*args, tile_remat=tile_remat))
         b = masked_rows(relational + evidence, query_valid)
         temporal = masked_rows(a + self.t_ff(self.t_ff_norm(a)), query_valid)
         relational = masked_rows(b + self.c_ff(self.c_ff_norm(b)), query_valid)
@@ -117,13 +122,16 @@ class SRSA(nn.Module):
         if activation_extra_gib < 0:
             raise ValueError('activation_extra_gib must be nonnegative')
         self.activation_extra_gib = activation_extra_gib
-        if execution_profile not in (None, "recipe", "wide-tiles-v1", "adaptive-remat-v1", "adaptive-lag-v1"):
+        gain = isinstance(cfg, GainMultiResolutionConfig)
+        allowed = ((None, "recipe", "gw-srsa-tiled-v2") if gain else
+                   (None, "recipe", "wide-tiles-v1", "adaptive-remat-v1", "adaptive-lag-v1"))
+        if execution_profile not in allowed:
             raise ValueError("Unrecognized model execution profile")
         self.adaptive_execution = (activation_extra_gib > 0 if execution_profile is None else
-                                   execution_profile in ("adaptive-remat-v1", "adaptive-lag-v1"))
+                                   execution_profile in ("adaptive-remat-v1", "adaptive-lag-v1", "gw-srsa-tiled-v2"))
         if not self.adaptive_execution and activation_extra_gib:
             raise ValueError("Memory budgets require an adaptive execution profile")
-        use_lag_vjp = execution_profile == "adaptive-lag-v1"
+        use_lag_vjp = execution_profile in ("adaptive-lag-v1", "gw-srsa-tiled-v2")
         w, s, d = cfg.patch_width, cfg.stream_width, cfg.final_width
         self.tokenizer = CorrectedProjection(getattr(cfg,"token_input_features",3*w), s)
         self.blocks = nn.ModuleList(DualStreamBlock(cfg, use_lag_vjp=use_lag_vjp) for _ in range(cfg.blocks))
@@ -339,8 +347,10 @@ class SRSAACER(SRSA):
         super().__init__(cfg, **kwargs)
         if getattr(cfg, "fusion_mode", None) is not None:
             from .multiresolution import ExtraDecoder, Fusion
-            self.coarse = nn.ModuleDict({str(d):ExtraDecoder(self) for d in (8,32)})
-            self.atf = Fusion(cfg.stream_width, cfg.fusion_mode)
+            fine_only = isinstance(cfg, GainMultiResolutionConfig)
+            if not fine_only:
+                self.coarse = nn.ModuleDict({str(d):ExtraDecoder(self) for d in (8,32)})
+            self.atf = Fusion(cfg.stream_width, cfg.fusion_mode, fine_only=fine_only)
 
     def _tokenize_with_positions(self, values, observed, time, channel_valid, row_valid):
         if hasattr(self, "atf"):

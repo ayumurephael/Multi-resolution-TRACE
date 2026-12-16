@@ -75,7 +75,7 @@ def normalizer(reference):
 
 class Predictor:
     def __init__(self, path, device, *, weights_only=False):
-        from shifted_attention.config import ACERConfig, config_from_checkpoint
+        from shifted_attention.config import ACERConfig, GainMultiResolutionConfig, config_from_checkpoint
         from shifted_attention.model import SRSA, SRSAACER
         self.device = torch.device(device)
         self.use_bfloat16 = self.device.type == "cuda" and torch.cuda.get_device_capability(self.device)[0] >= 8
@@ -92,6 +92,14 @@ class Predictor:
                     or cfg.aux_reconstruction):
                 raise ValueError("Invalid diagnostic export contract")
             self.tsad_only = ckpt["tasks"] == "tsad"
+        elif isinstance(cfg, GainMultiResolutionConfig):
+            if not cfg.aux_reconstruction:
+                raise ValueError("A fine-only GW-SRSA diagnostic release must declare its export format")
+            if "contract" in ckpt:
+                saved = ckpt["contract"]
+                if ("model_config" not in saved or saved.get("loss_version") != cfg.loss_version
+                        or saved.get("decoder_version", cfg.decoder_version) != cfg.decoder_version):
+                    raise ValueError("GW-SRSA checkpoint has an incompatible training contract")
         contract = ckpt.get("contract", {}).get("model_config")
         if contract is not None:
             contract_cfg = config_from_checkpoint(contract)
@@ -161,6 +169,8 @@ class Predictor:
         return np.where(hits>0, 1/(1+np.exp(-np.clip(mean,-700,700))), 0), hits
 
     def root(self, series, time, a, b, ref=None):
+        if self.tsad_only:
+            raise ValueError("TSAD-only release does not contain a localizer")
         stats = normalizer(ref if ref is not None else series[max(0,a-512):a])
         score = np.zeros(series.shape[1])
         evidence = np.zeros(series.shape[1], dtype=bool)

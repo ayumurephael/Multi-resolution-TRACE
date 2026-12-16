@@ -51,7 +51,7 @@ def runtime_identity(device, profile):
     return dict(git_commit=revision,package_sha256=digest.hexdigest(),
                 triton_kernel_sha256=sha256((package/"_lag_triton.py").read_bytes()).hexdigest(),
                 torch_version=str(torch.__version__),triton_version=triton_version,
-                eligible_lag_backend=backend_for(device) if profile=="adaptive-lag-v1" else "native")
+                eligible_lag_backend=backend_for(device) if profile in ("adaptive-lag-v1","gw-srsa-tiled-v2") else "native")
 
 
 class ThroughputMeasurement:
@@ -93,6 +93,8 @@ class ThroughputMeasurement:
             # Only synchronize on bounded probes; production remains asynchronous.
             if self.device.type=="cuda":
                 torch.cuda.synchronize(self.device)
+            if self.profile=="gw-srsa-tiled-v2" and dist.is_initialized():
+                dist.barrier()
             now=perf_counter()
             self.intervals.append(now-self.previous)
             for kind, shape, (start,forward,backward) in self.events:
@@ -106,7 +108,9 @@ class ThroughputMeasurement:
         if self.device.type=="cuda":
             torch.cuda.synchronize(self.device)
         seconds=perf_counter()-self.start
-        local=dict(rank=self.rank,seconds=seconds,step_wall_seconds=self.intervals,views=self.views,
+        local=dict(rank=self.rank,seconds=seconds,
+                   uuid=str(torch.cuda.get_device_properties(self.device).uuid) if self.device.type=="cuda" else None,
+                   tf32=torch.backends.cuda.matmul.allow_tf32,step_wall_seconds=self.intervals,views=self.views,
                    allocated_mib=torch.cuda.max_memory_allocated(self.device)/2**20 if self.device.type=="cuda" else 0,
                    reserved_mib=torch.cuda.max_memory_reserved(self.device)/2**20 if self.device.type=="cuda" else 0,
                    **runtime_identity(self.device,self.profile))

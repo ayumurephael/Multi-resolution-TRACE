@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import torch
 from .acer_slot import slot_attention
-from .config import SlotACERConfig, TraceConfig, MultiResolutionConfig
+from .config import SlotACERConfig, TraceConfig, MultiResolutionConfig, GainMultiResolutionConfig
 from .model import SRSAACER
 
 
@@ -96,7 +96,8 @@ def trace_comparison(reference_run, actual_run):
 def check_trace(device,seed,precision,config_class=TraceConfig):
     torch.manual_seed(seed)
     torch.backends.cuda.matmul.allow_tf32=False
-    cfg=replace(config_class(),blocks=1,acer_query_tile=11,acer_channel_tile=2,gru_precision="fp32")
+    cfg=replace(config_class(),blocks=1,acer_query_tile=11,acer_channel_tile=2,gru_precision="fp32",
+                **({"allow_test_fixture":True} if config_class is GainMultiResolutionConfig else {}))
     model=SRSAACER(cfg).to(device).eval()
     with torch.no_grad():
         model.acer_lag.normal_(std=.15)
@@ -172,14 +173,14 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--output',required=True,type=Path)
     p.add_argument('--architecture-id',choices=(SlotACERConfig.expected_architecture,TraceConfig.expected_architecture,
-                                                MultiResolutionConfig.expected_architecture),
+                                                MultiResolutionConfig.expected_architecture,GainMultiResolutionConfig.expected_architecture),
                    default=SlotACERConfig.expected_architecture)
     p.add_argument('--gru-precision',choices=('fp32','bf16_matmul_fp32_state'),default='fp32')
     args=p.parse_args()
     rank=int(os.environ.get('LOCAL_RANK','0'));device=torch.device('cuda',rank)
     torch.cuda.set_device(device)
     args.output.mkdir(parents=True,exist_ok=True)
-    cls = MultiResolutionConfig if args.architecture_id==MultiResolutionConfig.expected_architecture else TraceConfig
+    cls = {cls.expected_architecture:cls for cls in (MultiResolutionConfig, GainMultiResolutionConfig)}.get(args.architecture_id,TraceConfig)
     result=(check_trace(device,17000+rank,args.gru_precision,cls)
             if args.architecture_id==cls.expected_architecture else check(device,17000+rank))
     out=args.output/f'head-bf16-rank-{rank}.json'

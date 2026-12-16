@@ -1,8 +1,8 @@
 """Exact synthetic validation, held-out calibration, and test reporting (E.1).
 
-Each rank writes bounded-size batches of tied score counts to a private SQLite
-file on shared storage. Rank 0 combines equal float32 probabilities before
-evaluating AP. Memory does not grow with the number of known time points.
+Legacy jobs aggregate ties in per-rank SQLite. The GW-SRSA validation path
+streams lossless score records for a single in-memory sort per task on rank
+zero. Equal float32 probabilities share one precision/recall threshold.
 """
 import csv
 import gzip
@@ -18,6 +18,7 @@ from torch.utils.data import DataLoader, Subset
 
 from .data import FAMILIES, MODES, atomic_json, collate
 from .point_tallies import AncestorWriter, ancestor_code, publish_tallies
+from .packed_validation import MAX_EVAL_BATCH, packed_plan
 
 
 SCHEMA = """
@@ -89,22 +90,32 @@ class TiedScores:
         self.size = 0
 
 
-def _write_rank(model, dataset, indices, path, device, batch_size, workers, save_points=False):
+def _write_rank(model, dataset, indices, path, device, batch_size, workers, save_points=False,
+                packed_batches=None):
     device = torch.device(device)
-    loader = DataLoader(Subset(dataset,indices),batch_size=batch_size,shuffle=False,
-                        collate_fn=collate,num_workers=workers,pin_memory=device.type=="cuda",
-                        multiprocessing_context="spawn" if workers else None)
+    options = dict(collate_fn=collate,num_workers=workers,pin_memory=device.type=="cuda",
+                   multiprocessing_context="spawn" if workers else None)
+    if packed_batches is None:
+        loader = DataLoader(Subset(dataset,indices),batch_size=batch_size,shuffle=False,**options)
+    else:
+        # Use absolute corpus positions. No sampler-level padding or drop_last.
+        loader = DataLoader(dataset,batch_sampler=packed_batches,**options)
     db = sqlite3.connect(path)
     writer = AncestorWriter(path.with_suffix(".points")) if save_points else None
     try:
         db.executescript(SCHEMA)
-        root_hist, point_hist = TiedScores(db,0), TiedScores(db,1)
+        if packed_batches is not None:
+            from .fast_scores import FastScores
+            root_hist=FastScores(path.with_suffix(".root"))
+            point_hist=FastScores(path.with_suffix(".point"))
+        else:
+            root_hist, point_hist = TiedScores(db,0), TiedScores(db,1)
         placeholders = ",".join("?" for _ in WINDOW_COLUMNS)
         for batch in loader:
             features = [batch[name].to(device,non_blocking=True) for name in
                         ("values","observed","time","channel_valid","row_valid")]
             with torch.inference_mode(), torch.autocast(device.type, dtype=torch.bfloat16,
-                                                       enabled=device.type=="cuda"):
+                                                       enabled=device.type=="cuda" and packed_batches is None):
                 out = model(*features)
             def get_score(logits,valid):
                 score = torch.where(out[valid],out[logits].float().sigmoid(),0.0)
@@ -233,16 +244,24 @@ def _save_event_rows(db, path):
     temp.replace(path)
 
 
-def _summarise(db, output, purpose, dataset, parts):
-    root = _score_summary(db,0,calibration=True)
-    point = _score_summary(db,1,calibration=True)
+def _summarise(db, output, purpose, dataset, parts, *, packed=False):
+    if packed:
+        from .fast_scores import summarize_scores, empty_summary
+        parts=list(parts)
+        roots=summarize_scores([p.with_suffix(".root") for p in parts])
+        points=summarize_scores([p.with_suffix(".point") for p in parts])
+        root=roots[(None,None)]
+        point=points[(None,None)]
+    else:
+        root = _score_summary(db,0,calibration=True)
+        point = _score_summary(db,1,calibration=True)
     summary = _window_summary(db)["all"]
     point_metrics = {}
     for field,key in (("width","by_width"),("mode","by_mode")):
         scores = {}
         for (v,) in db.execute(f"SELECT DISTINCT {field} FROM windows ORDER BY {field}"):
             label = MODES[v] if field=="mode" else str(v)
-            scores[label] = _score_summary(db,1,field,v)
+            scores[label] = points.get((field,v), empty_summary()) if packed else _score_summary(db,1,field,v)
         point_metrics[key] = scores
     m, ap = summary["root_map"],point["ap"]
     report = dict(purpose=purpose,selection_score=(m+ap)/2 if m is not None and ap is not None else None,
@@ -322,12 +341,18 @@ def validate(model, dataset, indices, output: Path, device: torch.device, batch_
         order = indices[np.lexsort((table["ancestor"],table["family"],table["n"]))]
     else:
         order = indices[np.argsort(dataset.table["n"][indices],kind="stable")]
+    packed_batches=None
     if evaluation_cards is None:
         local_order=order[rank::world]
-    else:
-        if len(evaluation_cards)!=world or batch_size!=1:
-            raise ValueError("Rank-specific validation envelopes require one physical window per forward")
+    elif len(evaluation_cards)!=world:
+        raise ValueError("Expected one validation envelope per participating rank")
+    elif batch_size==MAX_EVAL_BATCH and all("evaluation_packs" in c for c in evaluation_cards):
+        packed_batches=packed_plan(dataset.table,order,evaluation_cards)[rank]
+        local_order=None
+    elif batch_size==1:
         local_order=validation_shards(dataset.table,order,evaluation_cards,getattr(model,"config",None))[rank]
+    else:
+        raise ValueError("Rank-specific validation requires measured batch-size limits")
     work = [tempfile.mkdtemp(prefix=".scores-",dir=output.parent) if rank == 0 else None]
     if distributed:
         dist.broadcast_object_list(work,src=0)
@@ -336,7 +361,8 @@ def validate(model, dataset, indices, output: Path, device: torch.device, batch_
     model.eval()
     error = None
     try:
-        _write_rank(model,dataset,local_order,tmp/f"rank-{rank}.db",device,batch_size,workers,purpose=="test")
+        _write_rank(model,dataset,local_order,tmp/f"rank-{rank}.db",device,batch_size,workers,purpose=="test",
+                    packed_batches=packed_batches)
     except Exception as exc:
         error = f"rank {rank}: {type(exc).__name__}: {exc}"
     finally:
@@ -355,7 +381,8 @@ def validate(model, dataset, indices, output: Path, device: torch.device, batch_
                 _combine(db,tmp/f"rank-{child}.db")
             if db.execute("SELECT COUNT(*) FROM windows").fetchone()[0] != len(indices):
                 raise ValueError("Validation window coverage mismatch")
-            outcome[1] = _summarise(db,output,purpose,dataset,(tmp/f"rank-{r}.points" for r in range(world)))
+            outcome[1] = _summarise(db,output,purpose,dataset,(tmp/f"rank-{r}.points" for r in range(world)),
+                                    packed=packed_batches is not None)
         except Exception as exc:
             outcome[0] = f"{type(exc).__name__}: {exc} (retained {tmp})"
         finally:

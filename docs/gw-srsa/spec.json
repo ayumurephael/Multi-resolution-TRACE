@@ -321,7 +321,16 @@
       "lme_receivers": 128,
       "lme_sources": 128,
       "lme_positions": 128
-    }
+    },
+    "validation_max_batch": 8,
+    "evaluation_precision": "fp32",
+    "validation_pack_sizes": [
+      1,
+      2,
+      4,
+      8
+    ],
+    "physical_placement": "shape-qualified-joint-or-split-with-ordinal-audit"
   },
   "benchmark": {
     "id": "tsb-ad-m-six-softplus-native-fine-v2",

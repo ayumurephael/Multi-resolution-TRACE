@@ -20,7 +20,8 @@ arch=(--architecture-id mr-trace-w256-atf-gw-srsa-fine-v2 --gru-precision fp32)
 production=(--sha "$EXPECTED_SHA" --policy "$ARTIFACTS/geometry.json" --dataset "$CORPUS")
 
 qualify() {
-    CUDA_VISIBLE_DEVICES=3 python3 -m pytest -q -p no:cacheprovider tests/test_mr_model.py tests/test_mr_training.py tests/test_gain_model*.py tests/test_gain_train*.py tests/test_gain_operator.py tests/test_gain_lag*.py
+    CUDA_VISIBLE_DEVICES=3 python3 -m pytest -q -p no:cacheprovider tests/test_mr_model.py tests/test_mr_training.py tests/test_gain_model*.py tests/test_gain_train*.py tests/test_gain_fast_scores.py tests/test_gain_placement.py tests/test_gain_operator.py tests/test_gain_lag*.py
+    CUDA_VISIBLE_DEVICES=3 python3 tests/gain_lme_bench.py --test-only > "$ARTIFACTS/lme-gpu.jsonl"
     python3 -m shifted_attention.acer_qualification --normalization-mode slot_channel_time --device cuda --output "$ARTIFACTS/kernel-gpu.json"
     "${world[@]}" shifted_attention.acer_head_admission "${arch[@]}" --output "$ARTIFACTS/heads"
     "${world[@]}" shifted_attention.acer_ddp_qualification "${arch[@]}" --output "$ARTIFACTS/ddp.json"

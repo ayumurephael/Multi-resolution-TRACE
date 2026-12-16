@@ -3,6 +3,7 @@ import argparse, json, math, os, subprocess, sys
 from pathlib import Path
 from shifted_attention.config import MultiResolutionConfig, TraceConfig, GainMultiResolutionConfig
 from dataclasses import asdict
+from shifted_attention.packed_validation import MAX_EVAL_BATCH
 
 RECIPE=["--architecture-id","srsa-acer-gru-w256-v1","--normalization-mode","slot_channel_time","--system","F","--stream-width","256","--seed","17","--steps","30000","--warmup","3000",
         "--global-batch","24","--microbatch","1","--eval-batch","1","--workers","1","--interval","8000",
@@ -16,6 +17,7 @@ MR_RECIPE = ["--architecture-id", MultiResolutionConfig.expected_architecture,
 GAIN = GainMultiResolutionConfig.expected_architecture
 PROFILE = "gw-srsa-tiled-v2"
 GAIN_RECIPE = ["--architecture-id", GAIN, "--fusion-mode", "split", *RECIPE[2:-1], PROFILE]
+GAIN_RECIPE[GAIN_RECIPE.index("--eval-batch")+1] = str(MAX_EVAL_BATCH)
 
 
 def admission(receipt,sha,validation):
@@ -92,10 +94,11 @@ def main():
     recipe=GAIN_RECIPE if gain else MR_RECIPE if mr else RECIPE
     if gain and (policy.get("execution_profile")!=PROFILE
                  or min(policy["schedule"]["min_tasks"])<1
+                 or not all(c.get("evaluation_packs") for c in policy["cards"])
                  or policy["schedule"]["canonical_sha256"]!="bb264ad0f95454cd56e5dede029b217f2d29caa36adc2d1829d61240f088849d"
                  or len(set(c["device_uuid"] for c in policy["cards"]))!=6):
         raise ValueError("unqualified gain-weighted workload")
-    if policy["schedule"]["updates"] != 30000 or policy["schedule"]["windows"] != 720000 or policy["eval_batch"] != 1:
+    if policy["schedule"]["updates"] != 30000 or policy["schedule"]["windows"] != 720000 or policy["eval_batch"] != (MAX_EVAL_BATCH if gain else 1):
         raise ValueError("policy lacks complete seed-17/30k shape coverage")
     if os.getenv("GRU_PRECISION", policy["gru_precision"]) != policy["gru_precision"]:
         raise ValueError("requested precision differs from measured policy")
@@ -127,8 +130,19 @@ def main():
         validation = json.loads((qroot/"validation-timing.json").read_text())
         if gain:
             from shifted_attention.train import execution_config
+            from shifted_attention.view_schedule import policy_digest
+            lme=[json.loads(s) for s in (qroot/"lme-gpu.jsonl").read_text().splitlines() if s.strip()]
+            if (not lme or lme[-1].get("status")!="all checks passed"
+                    or not any(row.get("parity")=="pass" and row["shape"][3:5]==[1024,128] for row in lme)):
+                raise ValueError("require full-shape LME forward/VJP parity")
+            audit=json.loads((args.receipt.parent/"pilot-views.json").read_text())
+            expected=json.loads(args.receipt.read_text())["last_measured_step"]
+            if (audit["sha"]!=head or audit["steps"]!=expected
+                    or any(audit[k]!=expected*24 for k in ("clean","masked","windows"))
+                    or audit["policy"]!=policy_digest(policy["cards"])):
+                raise ValueError("pilot failed view identity or mask audit")
             cfg=GainMultiResolutionConfig()
-            if (measured["model_config"]!=asdict(cfg)
+            if (validation.get("evaluation_precision")!="fp32" or measured["model_config"]!=asdict(cfg)
                     or measured.get("execution_model_config")!=asdict(execution_config(cfg,PROFILE))
                     or measured["execution_profile"]!=PROFILE
                     or measured["warmup_steps"]!=3000 or measured["checkpoint_interval"]!=8000
@@ -147,7 +161,7 @@ def main():
                    or probe_run["model_parameters"] != (33_161_345 if gain else 47_044_495)):
             raise ValueError("stale MR-TRACE workload or training contract")
         if (validation.get("gru_precision") != policy["gru_precision"] or validation.get("uuids") != [c["device_uuid"] for c in policy["cards"]]
-                or validation.get("world_size") != 6 or validation.get("eval_batch") != 1
+                or validation.get("world_size") != 6 or validation.get("eval_batch") != policy["eval_batch"]
                 or validation.get("workers") != 1 or validation.get("architecture_id") != policy["architecture_id"]):
             raise ValueError("evaluation timing does not match the production workload")
         decision=admission(json.loads(args.receipt.read_text()),head,validation)

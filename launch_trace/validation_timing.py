@@ -75,7 +75,7 @@ def main():
         indices, counts = next(runs)
         synchronize(device)
         start = time.perf_counter()
-        summary = validate(model, corpus, indices, root / (label + ".json"), device, 1, 1, purpose=purpose, evaluation_cards=policy["cards"])
+        summary = validate(model, corpus, indices, root / (label + ".json"), device, policy["eval_batch"], 1, purpose=purpose, evaluation_cards=policy["cards"])
         seconds = max_seconds(start, device)
         if summary["denominators"]["windows"] != len(indices):
             raise RuntimeError("incomplete pilot")
@@ -103,7 +103,7 @@ def main():
                         architecture_id=cfg.architecture_id, fusion_mode=getattr(cfg, "fusion_mode", None),
                         uuids=[c["device_uuid"] for c in policy["cards"]],
                         validation_manifest=corpus.meta["manifest_sha256"], seed=17, world_size=6,
-                        eval_batch=1, workers=1, gru_precision=cfg.gru_precision, pilot_weights="seed-17 initialization",
+                        eval_batch=policy["eval_batch"], evaluation_precision="fp32" if gain else "bf16", workers=1, gru_precision=cfg.gru_precision, pilot_weights="seed-17 initialization",
                         measured_data="validation selection only", strata=strata,
                         stratum_columns=["width", "length_bin_index", "mode_id"],
                         length_bin_upper_edges=[256,512,1024,2048,4096], warmup=warmup, measured=measured,

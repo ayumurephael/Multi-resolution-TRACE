@@ -4,6 +4,12 @@ This branch implements `mr-trace-w256-atf-gw-srsa-fine-v2` with **33,161,345 tra
 
 [Method](docs/gw-srsa/PAPER_METHOD.zh-CN.md) · [Router](docs/gw-srsa/IMPLEMENTATION_APPENDIX.zh-CN.md) · [Lag reader](docs/gw-srsa/LAG_KERNEL_APPENDIX.zh-CN.md) · [Integration](docs/gw-srsa/INTEGRATION_APPENDIX.zh-CN.md) · [Specification](docs/gw-srsa/spec.json)
 
+## Scheduling on a shared node
+
+Training retains a one-window microbatch. [The scheduler](shifted_attention/gw_placement.py) profiles each card by width and length, excludes untested memory envelopes, bounds cold-start outliers and assigns the longest predicted tasks first. It can place a large window's supervised and masked passes on different devices. The masks, three loss denominators and sample IDs are unchanged. Rank synchronizations use one shared optimizer step. At pilot completion, `pilot-views.json` records a check of all executed ordinals, view roles and mask fingerprints against the canonical sampler.
+
+[Evaluation](shifted_attention/packed_validation.py) uses measured pack sizes 1, 2, 4 or 8, grouping compatible windows of one width with a small length spread. Masks exclude right padding. Synthetic selection, calibration and test run with FP32 projections and TF32 disabled. Lossless score records preserve ties for global and stratified metrics. Training retains its BF16 matmuls and FP32 accumulators. Validation, calibration and synthetic test coverage remain complete. These changes can alter floating-point reduction order. The regression suite compares packed and individual predictions, masks, denominators and aggregate outputs.
+
 ## Verify and launch v2
 
 Use the environment below with PyTorch, Triton, pytest and the replacement 2,016,000-window release. Run at the repository root. The node script expects the research platform environment, corpus and reader cache paths defined in [gw_node.sh](launch_trace/gw_node.sh). Set `TRACE_ENV` if the platform environment file has a different location. Use one fresh artifact directory per qualification.

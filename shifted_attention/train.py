@@ -607,6 +607,17 @@ def run(args):
                                       sums=sums_logged.tolist(),counts=numbers.tolist(),grad_norm=float(norm))),flush=True)
         if measurement is not None:
             if measurement.finished(step,cursor):
+                if ledger is not None and isinstance(config,GainMultiResolutionConfig):
+                    observed=ledger.flush()
+                    if rank==0:
+                        evidence=ledger.receipt(observed)
+                        if len(observed)!=cursor or cursor!=step*24:
+                            raise RuntimeError("pilot window ledger disagrees with consumed prefix")
+                        atomic_json(args.output/"pilot-views.json",dict(
+                            sha=versions()["git_commit"],steps=step,windows=cursor,
+                            clean=cursor,masked=cursor,policy=evidence["policy"],
+                            sha256=evidence["sha256"],canonical_hash=hashlib.sha256(
+                                observed.astype("<u4").tobytes()).hexdigest()))
                 barrier()
                 if dist.is_initialized():
                     dist.destroy_process_group()

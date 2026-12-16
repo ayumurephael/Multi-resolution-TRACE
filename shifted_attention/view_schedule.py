@@ -142,6 +142,12 @@ def make_plan(table,indices,cfg,cards):
     order=sorted(range(24),key=lambda i:-sizes[i]["joint"])
     tasks=[(i,k) for i in order[:6] for k in ("clean","masked")]+[(i,"joint") for i in order[6:]]
     tasks.sort(key=lambda j:-sizes[j[0]][j[1]])
+    if "train_cost" in cards[0]:
+        from .gw_placement import place
+        assignment=place(shapes,cards)
+        if assignment is not None:
+            return "weighted",assignment
+        # Rare shape sets may require the general matching fallback.
     if "train_speed" in cards[0]:
         plan=_weighted_placement(tasks,shapes,sizes,cards)
         if plan is None:

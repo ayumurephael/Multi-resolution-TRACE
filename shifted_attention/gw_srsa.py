@@ -78,11 +78,17 @@ def affinities(rq,rk,visible,a,floor,tiles):
     # Apply normalization after the dot product to avoid a second large copy of K.
     c=(trajectory @ trajectory.transpose(-1,-2))*(norm.unsqueeze(-1)*norm.unsqueeze(-2))
     gram=(.5*(c+c.transpose(-1,-2))).square()
+    reduce=_UnitLME.apply
+    if (q.is_cuda and q.dtype==torch.float32 and p_tile<=128 and q.size(3)>=16
+            and q.size(4)>=16 and torch.cuda.get_device_capability(q.device)[0]>=9
+            and not torch.are_deterministic_algorithms_enabled()):
+        from ._gw_lme_triton import UnitLMECuda
+        reduce=UnitLMECuda.apply
     s_rows,n_rows=[],[]
     for i in _slices(len(ids),i_tile):
         scores,counts=[],[]
         for j in _slices(len(ids),j_tile):
-            s,n=_UnitLME.apply(q[:,:,:,:,i],k[:,:,:,:,j],qo[:,:,:,:,i],ko[:,:,:,:,j],
+            s,n=reduce(q[:,:,:,:,i],k[:,:,:,:,j],qo[:,:,:,:,i],ko[:,:,:,:,j],
                                ids[i,None]!=ids[None,j],a,p_tile)
             scores.append(s)
             counts.append(n)

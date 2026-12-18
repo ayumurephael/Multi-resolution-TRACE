@@ -1,6 +1,30 @@
-# Multi-resolution TRACE with Gain-Weighted Anti-Redundancy SRSA
+# MR-TRACE
 
-This branch implements `mr-trace-w256-atf-gw-srsa-fine-v2` with **33,161,345 trainable parameters**. The three internal temporal grids and ATF supply context to a single fine-grid anomaly decoder. The channel router performs three differentiable majorization updates with a gain-weighted diagonal metric, a shared source redundancy penalty and an unused-mass option. The lag reader consumes the resulting source mass. The model retains the three-round recurrent root-cause reader and the masked reconstruction training task.
+[Hugging Face weights](https://huggingface.co/ayumurephael/MR-TRACE-19k) · [GitHub release](https://github.com/ayumurephael/Multi-resolution-TRACE/releases/tag/mr-trace-19k) · [评测与复现](BENCHMARKS.md)
+
+MR-TRACE combines three internal temporal resolutions with cross-channel attention and adaptive feature fusion. One fine-resolution decoder produces anomaly logits. A recurrent reader ranks candidate root causes. The released checkpoint contains all **33,161,345** parameters at step 19,000, including the auxiliary reconstruction head. The anomaly detection path uses **23,176,951** parameters.
+
+## Multivariate inference
+
+Install the project from this branch with `python -m pip install -e .`. The detector expects a finite float array with shape `[time, channels]`. Use a recent PyTorch version (tested on 2.10.0 with CUDA 12.8). Run on CPU or a CUDA GPU, with TF32 matrix multiplication disabled.
+
+```python
+import numpy as np
+from shifted_attention.evaluation.mr_trace import score
+
+x = np.load("observations.npy", allow_pickle=False)
+scores = score(x)                              # default level, 12d
+dual = score(x, mode="dual", overlap=4)        # both paths, 4d
+assert scores.shape == dual.shape == (len(x),)
+```
+
+`mode` accepts `"level"` or `"dual"`. Both accept `overlap=4` and `overlap=12`. The first call verifies and caches [MR-TRACE-19k.pt](https://huggingface.co/ayumurephael/MR-TRACE-19k/resolve/cff2bb61be856053e5ef4a25f643ea2dd8b5c0e8/MR-TRACE-19k.pt). For offline use, set `MR_TRACE_WEIGHTS` or pass `checkpoint=` with a local file. SHA-256 is `85345840f028b3f69b71c7d76c20a6371bf96e2a52eed863c62e785046783324`.
+
+The model sees six views of a complete recording, each built directly from blocks of 1, 2, 4, 8, 16 or 32 observations. It averages logits from overlapping inference windows on each view. It then applies Softplus and takes the maximum of all activated scores whose support contains an original timestamp. The native level view keeps its point scores. The output is the arithmetic mean across views. In dual mode, first differences of the block means follow the same process with anchors halfway between neighboring centers. The two raw path means are added. This needs at least 33 observations. Both settings score retrospective recordings and may use later observations.
+
+## Architecture and training
+
+The channel router performs three differentiable majorization updates with a gain-weighted diagonal metric, a shared source redundancy penalty and an unused-mass option. The lag reader consumes the resulting source mass. Model-internal resolutions are 1, 8 and 32. The learned internal features and the outer views serve separate roles.
 
 [Method](docs/gw-srsa/PAPER_METHOD.zh-CN.md) · [Router](docs/gw-srsa/IMPLEMENTATION_APPENDIX.zh-CN.md) · [Lag reader](docs/gw-srsa/LAG_KERNEL_APPENDIX.zh-CN.md) · [Integration](docs/gw-srsa/INTEGRATION_APPENDIX.zh-CN.md) · [Specification](docs/gw-srsa/spec.json)
 

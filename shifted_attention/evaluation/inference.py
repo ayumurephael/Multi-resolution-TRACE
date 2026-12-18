@@ -81,7 +81,11 @@ class Predictor:
         self.use_bfloat16 = self.device.type == "cuda" and torch.cuda.get_device_capability(self.device)[0] >= 8
         self.precision = "bf16-matmul-fp32-state" if self.use_bfloat16 else "fp32"
         # Training snapshots contain Python/NumPy optimizer and RNG state. Only load trusted ones.
-        ckpt = torch.load(Path(path), map_location="cpu", weights_only=weights_only)
+        from ._mr_trace_weights import NAME, SHA256, load_weights
+        if Path(path).name == NAME or digest(path) == SHA256:
+            ckpt = dict(model_config=asdict(GainMultiResolutionConfig()), model=load_weights(path))
+        else:
+            ckpt = torch.load(Path(path), map_location="cpu", weights_only=weights_only)
         config = dict(ckpt["model_config"])
         weights = ckpt["model"]
         cfg = config_from_checkpoint(config)
@@ -124,10 +128,10 @@ class Predictor:
             raise ValueError("Export parameter count differs from its declared model")
         self.model.to(self.device).eval().requires_grad_(False)
 
-    def outer_scores(self, observations, grid="six"):
+    def outer_scores(self, observations, grid="six", *, mode="level", overlap=12):
         """Full-file context expansion. No labels, file name, reference prefix or timestamps."""
         from .softplus import SixScaleSoftplus
-        return SixScaleSoftplus(self.model, grid=grid).score_with_coverage(observations)
+        return SixScaleSoftplus(self.model, grid=grid, mode=mode, overlap=overlap).score_with_coverage(observations)
 
     @torch.inference_mode()
     def window(self, series, time, stats, *, tasks="both"):

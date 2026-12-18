@@ -75,7 +75,10 @@ def _predict_one(predictor, identity, path, split, output):
         torch.cuda.synchronize(device)
         torch.cuda.reset_peak_memory_stats(device)
     start = time.perf_counter()
-    scores, counts = predictor.outer_scores(x, identity["grid"])
+    routing = {}
+    if "overlap" in identity:
+        routing = dict(mode=identity["mode"], overlap=identity["overlap"])
+    scores, counts = predictor.outer_scores(x, identity["grid"], **routing)
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     seconds = time.perf_counter() - start
@@ -107,6 +110,13 @@ def run_grid(args, predictor, grid):
                     width=WINDOW_SIZE, stride=STEP_SIZE, normalization="window-median-iqr-linear-clip30",
                     aggregation="mean-overlap-logits/center-interpolation/softplus/mean-grids",
                     input="all-retained-feature-rows-no-prefix", period="csv-precision-first-channel-rank1")
+    if isinstance(config, GainMultiResolutionConfig) and grid == "six":
+        mode = getattr(args, "mode", None) or "level"
+        overlap = getattr(args, "overlap", None) or 12
+        identity.update(protocol_version="mr-trace-max-v1", mode=mode, overlap=overlap,
+                        aggregation="mean-window-logits/softplus/overlap-max/mean-grids/sum-paths")
+    elif getattr(args, "mode", None) is not None or getattr(args, "overlap", None) is not None:
+        raise ValueError("Select MR-TRACE with six external grids to use --mode or --overlap")
     # Use canonical JSON types in memory too, including configs with tuples.
     identity = json.loads(json.dumps(identity, allow_nan=False))
     out = args.output

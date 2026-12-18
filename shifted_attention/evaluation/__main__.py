@@ -18,7 +18,7 @@ def main(argv=None):
     score.add_argument("--output", type=Path, required=True, help="Directory containing prediction-manifest.json")
     for name in ("timercd","tsb","rca"):
         cmd = cmds.add_parser(name)
-        cmd.add_argument("--checkpoint", type=Path, help="SRSA training checkpoint with model_config and model weights")
+        cmd.add_argument("--checkpoint", type=Path, help="MR-TRACE-19k.pt or a trusted project checkpoint")
         cmd.add_argument("--predictor",choices=["srsa","shifted","severity"] if name=="rca" else ["srsa","shifted","severity","author"],
                          default="srsa")
         cmd.add_argument("--data", type=Path, required=True)
@@ -34,6 +34,10 @@ def main(argv=None):
                              help="Maximum exact query rows per tile on large multivariate original-model inputs")
             cmd.add_argument("--split", choices=["U","M","both"], default="both" if name=="timercd" else None)
             if name == "tsb":
+                cmd.add_argument("--mode", choices=["level", "dual"], default=None,
+                                 help="MR-TRACE six-grid input paths (default: level)")
+                cmd.add_argument("--overlap", type=int, choices=[4, 12], default=None,
+                                 help="MR-TRACE restoration width in grid units (default: 12)")
                 cmd.add_argument("--predict-only", action="store_true",
                                  help="Save label-free outer-grid scores and stop before invoking score-tsb")
                 cmd.add_argument("--outer-grid", choices=["auto", "six", "native", "legacy"], default="auto",
@@ -46,6 +50,9 @@ def main(argv=None):
     industrial.add_argument("--spec", type=Path, required=True)
     industrial.add_argument("--data", type=Path, required=True)
     args = parser.parse_args(argv)
+    if (getattr(args, "mode", None) is not None or getattr(args, "overlap", None) is not None):
+        if args.predictor not in ("srsa", "shifted") or args.outer_grid not in ("auto", "six"):
+            parser.error("MR-TRACE --mode and --overlap require a six-scale neural predictor")
     if getattr(args,"predictor",None) in {"srsa","shifted"} and args.checkpoint is None:
         parser.error("the SRSA predictor requires --checkpoint")
     if args.action == "export":

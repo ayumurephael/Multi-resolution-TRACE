@@ -4,6 +4,24 @@
 
 MR-TRACE combines three internal temporal resolutions with cross-channel attention and adaptive feature fusion. One fine-resolution decoder produces anomaly logits. A recurrent reader ranks candidate root causes. The released checkpoint contains all **33,161,345** parameters at step 19,000, including the auxiliary reconstruction head. The anomaly detection path uses **23,176,951** parameters.
 
+## TSB-AD-M results
+
+MR-TRACE at step 19,000 achieved **48.7658% VUS-PR** across all **180 multivariate evaluation series**. [TSB-AD PR #108](https://github.com/thedatumorg/TSB-AD/pull/108) reports the following file-wise means. Each series carries equal weight, and higher values are better for all nine metrics.
+
+| Metric | Mean (0–1) | Mean (%) |
+|:--|--:|--:|
+| VUS-PR ↑ | **0.487658** | **48.7658%** |
+| VUS-ROC ↑ | 0.867460 | 86.7460% |
+| AUC-PR ↑ | 0.460150 | 46.0150% |
+| AUC-ROC ↑ | 0.852769 | 85.2769% |
+| Standard-F1 ↑ | 0.495022 | 49.5022% |
+| PA-F1 ↑ | 0.654106 | 65.4106% |
+| Event-based-F1 ↑ | 0.561440 | 56.1440% |
+| R-based-F1 ↑ | 0.468844 | 46.8844% |
+| Affiliation-F ↑ | 0.859746 | 85.9746% |
+
+The evaluation used the [TSB-AD multivariate runner](https://github.com/ayumurephael/TSB-AD/blob/4bb719fb46afb2f2f1952ac58420c9b5211a4e2a/benchmark_exp/Run_Detector_M.py) and the benchmark's unchanged `get_metrics` function. [Per-file metrics (CSV)](https://github.com/ayumurephael/TSB-AD/blob/4bb719fb46afb2f2f1952ac58420c9b5211a4e2a/benchmark_exp/leaderboard_results/Multi_MR-TRACE.csv) · [Reproduction command](https://github.com/thedatumorg/TSB-AD/pull/108)
+
 ## Multivariate inference
 
 Install the project from this branch with `python -m pip install -e .`. The detector expects a finite float array with shape `[time, channels]`. Use a recent PyTorch version (tested on 2.10.0 with CUDA 12.8). Run on CPU or a CUDA GPU, with TF32 matrix multiplication disabled.

@@ -33,6 +33,26 @@ scores, native_counts = model.outer_scores(x, grid="six")
 
 ## 2　MR-TRACE 的 TSB-AD-M 评测
 
+### 2.1　提交结果
+
+[TSB-AD PR #108](https://github.com/thedatumorg/TSB-AD/pull/108) 中的 MR-TRACE 19k 使用默认配置，在全部 **180 条多变量评测序列**上的 **VUS-PR 为 48.7658%**。下表对每个文件的指标等权求均值，两列均从未舍入的均值计算。九项指标均为越高越好。
+
+| 指标 | 文件均值（0–1） | 文件均值（%） |
+|:--|--:|--:|
+| VUS-PR ↑ | **0.487658** | **48.7658%** |
+| VUS-ROC ↑ | 0.867460 | 86.7460% |
+| AUC-PR ↑ | 0.460150 | 46.0150% |
+| AUC-ROC ↑ | 0.852769 | 85.2769% |
+| Standard-F1 ↑ | 0.495022 | 49.5022% |
+| PA-F1 ↑ | 0.654106 | 65.4106% |
+| Event-based-F1 ↑ | 0.561440 | 56.1440% |
+| R-based-F1 ↑ | 0.468844 | 46.8844% |
+| Affiliation-F ↑ | 0.859746 | 85.9746% |
+
+[逐文件指标 CSV](https://github.com/ayumurephael/TSB-AD/blob/4bb719fb46afb2f2f1952ac58420c9b5211a4e2a/benchmark_exp/leaderboard_results/Multi_MR-TRACE.csv) 和 [Run_Detector_M.py](https://github.com/ayumurephael/TSB-AD/blob/4bb719fb46afb2f2f1952ac58420c9b5211a4e2a/benchmark_exp/Run_Detector_M.py) 均指向提交时的代码版本。复现提交结果时，在该版本的 TSB-AD 仓库根目录执行 [PR 中的命令](https://github.com/thedatumorg/TSB-AD/pull/108)。评测对每条分数序列调用原版 `get_metrics`。
+
+### 2.2　本仓库的评测流程
+
 [19k 权重](https://huggingface.co/ayumurephael/MR-TRACE-19k) 是完整模型的 PyTorch 张量字典，包含训练期重建头，不含优化器、随机状态和训练数据。下载后保留文件名 `MR-TRACE-19k.pt`，放在 `models/` 下。推理接口校验 SHA-256，严格加载 379 个张量。联合推理保留 32,635,264 个参数，检测路径使用 23,176,951 个参数。
 
 ```bash

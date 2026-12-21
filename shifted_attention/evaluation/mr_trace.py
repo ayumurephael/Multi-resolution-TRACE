@@ -1,4 +1,4 @@
-"""Public MR-TRACE inference. Compatible with the frozen 19k release."""
+"""Public MR-TRACE(ZS) inference. Compatible with the frozen 19k release."""
 from functools import lru_cache
 import os
 
@@ -21,12 +21,8 @@ def _load(device, checkpoint):
     return model.requires_grad_(False).eval().to(device)
 
 
-def score(x, *, mode="level", overlap=12, device="auto", checkpoint=None):
-    """Score a finite [T, C] array and return unscaled float64 scores of shape [T].
-
-    Set mode="dual" to add the six-resolution first-difference scores.
-    Set overlap=4 or 12 to select the support multiplier for both paths.
-    """
+def score(x, *, device="auto", checkpoint=None):
+    """Score a finite [T, C] array and return unscaled float64 scores of shape [T]."""
     x = np.asarray(x, dtype=np.float32)
     if x.ndim == 1:
         x = x[:, None]
@@ -35,4 +31,4 @@ def score(x, *, mode="level", overlap=12, device="auto", checkpoint=None):
     if device == "auto":
         device = "cuda" if torch.cuda.is_available() else "cpu"
     model = _load(device, checkpoint or os.environ.get("MR_TRACE_WEIGHTS"))
-    return SixScaleSoftplus(model, mode=mode, overlap=overlap).decision_function(x)
+    return SixScaleSoftplus(model).decision_function(x)

@@ -176,7 +176,9 @@ def test_gain_strict_export_and_score(tmp_path):
     x = np.random.default_rng(17).normal(size=(47, 4)).astype("float32")
     x[:, 3] = np.nan
     x[11] = np.nan
-    scores = [source.outer_scores(x, grid) for grid in ("six", "native")]
+    score, counts = source.outer_scores(x)
+    with pytest.raises(ValueError, match="six external grids"):
+        source.outer_scores(x, grid="native")
     roots = source.root(x, np.arange(len(x)), 6, 43)
     assert roots[2] == 1 and roots[0][-1] == 0
     for task in ("both", "tsad"):
@@ -184,11 +186,10 @@ def test_gain_strict_export_and_score(tmp_path):
         target = Predictor(release, "cpu", weights_only=True)
         assert not target.model.config.aux_reconstruction
         assert not any(k.startswith(("coarse.", "reconstructor.")) for k in target.model.state_dict())
-        for grid, (score, counts) in zip(("six", "native"), scores):
-            values, hits = target.outer_scores(x, grid)
-            np.testing.assert_array_equal(values, score)
-            np.testing.assert_array_equal(hits, counts)
-            assert values[11] == hits[11] == 0
+        values, hits = target.outer_scores(x)
+        np.testing.assert_array_equal(values, score)
+        np.testing.assert_array_equal(hits, counts)
+        assert values[11] == hits[11] == 0
         if task == "both":
             np.testing.assert_array_equal(target.root(x, np.arange(len(x)), 6, 43)[0], roots[0])
         else:

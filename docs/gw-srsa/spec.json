@@ -333,7 +333,8 @@
     "physical_placement": "shape-qualified-joint-or-split-with-ordinal-audit"
   },
   "benchmark": {
-    "id": "tsb-ad-m-six-softplus-native-fine-v2",
+    "id": "mr-trace-zs-v1",
+    "name": "MR-TRACE(ZS)",
     "split": "TSB-AD-M-Eva",
     "files": 180,
     "official_metrics_sha": "303dffbfc11612995b17b06633f8c9d0ea0e38e5",
@@ -346,9 +347,6 @@
       16,
       32
     ],
-    "diagnostic_outer_scales": [
-      1
-    ],
     "window": 2048,
     "stride": 512,
     "tail": "unique_end_aligned",
@@ -360,9 +358,8 @@
       "local_normalize",
       "mr_inference_with_window_native_statistics",
       "mean_overlapping_fine_logits",
-      "center_interpolate",
-      "softplus",
-      "mean_outer_scores"
+      "restore_native_and_max_12d_logits",
+      "within_series_pooling"
     ],
     "score_dtype": "float64",
     "primary": "VUS-PR",

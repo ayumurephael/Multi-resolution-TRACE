@@ -34,15 +34,11 @@ def main(argv=None):
                              help="Maximum exact query rows per tile on large multivariate original-model inputs")
             cmd.add_argument("--split", choices=["U","M","both"], default="both" if name=="timercd" else None)
             if name == "tsb":
-                cmd.add_argument("--mode", choices=["level", "dual"], default=None,
-                                 help="MR-TRACE six-grid input paths (default: level)")
-                cmd.add_argument("--overlap", type=int, choices=[4, 12], default=None,
-                                 help="MR-TRACE restoration width in grid units (default: 12)")
                 cmd.add_argument("--predict-only", action="store_true",
                                  help="Save label-free outer-grid scores and stop before invoking score-tsb")
                 cmd.add_argument("--outer-grid", choices=["auto", "six", "native", "legacy"], default="auto",
-                                 help="TRACE defaults to six scales and split M. Native keeps only r=1. "
-                                      "Legacy retains the historical reference-prefix protocol.")
+                                 help="MR-TRACE(ZS) uses six scales and defaults to split M. "
+                                      "Native and legacy are for earlier architectures.")
             if name == "timercd":
                 cmd.add_argument("--metric-engine",choices=["fast","default"],default="fast",
                                  help="Published integration implements both threshold grids; fast is its CLI default")
@@ -50,9 +46,6 @@ def main(argv=None):
     industrial.add_argument("--spec", type=Path, required=True)
     industrial.add_argument("--data", type=Path, required=True)
     args = parser.parse_args(argv)
-    if (getattr(args, "mode", None) is not None or getattr(args, "overlap", None) is not None):
-        if args.predictor not in ("srsa", "shifted") or args.outer_grid not in ("auto", "six"):
-            parser.error("MR-TRACE --mode and --overlap require a six-scale neural predictor")
     if getattr(args,"predictor",None) in {"srsa","shifted"} and args.checkpoint is None:
         parser.error("the SRSA predictor requires --checkpoint")
     if args.action == "export":

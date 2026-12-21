@@ -1,12 +1,12 @@
-"""MR-TRACE retrospective scoring with support for historical checkpoints."""
+"""MR-TRACE(ZS) retrospective scoring with support for historical checkpoints."""
 import numpy as np
 import torch
 
 from ..config import ACERConfig, GainMultiResolutionConfig
-from ._mr_trace_grid import _restore, block_view
+from ._mr_trace_grid import SCALES, _fuse, _restore, _softplus, block_view
 from .inference import normalizer, starts
 
-GRIDS = {"six": (1, 2, 4, 8, 16, 32), "native": (1,)}
+GRIDS = {"six": SCALES, "native": (1,)}
 WINDOW_SIZE = 2048
 STEP_SIZE = 512
 
@@ -26,9 +26,9 @@ def normalize_window(window):
 
 
 class SixScaleSoftplus:
-    """Run all internal branches on each view window. Native is an external-grid ablation."""
+    """Use all six views for MR-TRACE(ZS). Older architectures support a native ablation."""
 
-    def __init__(self, model, *, grid="six", mode="level", overlap=12):
+    def __init__(self, model, *, grid="six"):
         if model.training:
             raise ValueError("Call model.eval() before scoring")
         self.model = model
@@ -37,14 +37,10 @@ class SixScaleSoftplus:
             raise ValueError("Expected CPU or CUDA")
         self.bf16 = self.device.type == "cuda" and torch.cuda.get_device_capability(self.device)[0] >= 8
         self.forward_kwargs = {"tasks": "tsad"} if isinstance(model.config, ACERConfig) else {}
+        self.zero_shot = isinstance(model.config, GainMultiResolutionConfig)
+        if self.zero_shot and grid != "six":
+            raise ValueError("MR-TRACE(ZS) requires six external grids")
         self.resolutions = GRIDS[grid]
-        self.use_max = isinstance(model.config, GainMultiResolutionConfig) and grid == "six"
-        if mode not in ("level", "dual") or overlap not in (4, 12) or not isinstance(overlap, (int, np.integer)):
-            raise ValueError("Expected mode level or dual and integer overlap 4 or 12")
-        if not self.use_max and (mode != "level" or overlap != 12):
-            raise ValueError("Non-default mode and overlap require six-grid MR-TRACE")
-        self.mode = mode
-        self.overlap = int(overlap)
 
     def _predict_batch(self, windows):
         values, masks = zip(*windows)
@@ -96,41 +92,34 @@ class SixScaleSoftplus:
 
     @torch.inference_mode()
     def score_with_coverage(self, observations, *, on_grid=None):
-        """Optionally observe each grid after interpolation, before final masking."""
+        """Optionally observe the restored logits and raw Softplus before fusion."""
         x = np.asarray(observations, dtype=np.float32)
         if x.ndim == 1:
             x = x[:, None]
         if x.ndim != 2 or min(x.shape) < 1:
             raise ValueError("Expected non-empty [time, channels] observations")
-        if self.mode == "dual" and len(x) <= 32:
-            raise ValueError("Dual mode requires at least 33 time steps")
-        total = np.zeros(len(x), dtype=np.float64)
-        change = np.zeros_like(total) if self.mode == "dual" else None
-        clock = np.arange(len(x))
-        for r in self.resolutions:
+        if self.zero_shot:
+            restored = np.empty((len(SCALES), len(x)), dtype=np.float64)
+        else:
+            total = np.zeros(len(x), dtype=np.float64)
+            clock = np.arange(len(x))
+        for i, r in enumerate(self.resolutions):
             view, centers = block_view(x, r)
             logits, counts = self._view_logits(view)
             if r == 1:
                 native_counts = counts
-            if self.use_max:
-                activated = np.where(counts > 0, np.logaddexp(0., logits), 0.)
-                positive = _restore(activated, len(x), r, False, self.overlap)
+            if self.zero_shot:
+                aligned = _restore(logits, len(x), r)
+                restored[i] = aligned
                 if on_grid is not None:
-                    aligned = _restore(logits, len(x), r, False, self.overlap)
+                    positive = _softplus(aligned)
             else:
                 aligned = np.interp(clock, centers, logits)
                 positive = np.logaddexp(0., aligned)
-            total += positive
+                total += positive
             if on_grid is not None:
                 on_grid(r, centers, logits, counts, aligned, positive)
-            if change is not None:
-                delta, hits = self._view_logits(np.diff(view, axis=0))
-                # A missing transition cannot create positive anomaly evidence.
-                activated = np.where(hits > 0, np.logaddexp(0., delta), 0.)
-                change += _restore(activated, len(x), r, True, self.overlap)
-        score = total / len(self.resolutions)
-        if change is not None:
-            score += change / len(self.resolutions)
+        score = _fuse(restored) if self.zero_shot else total / len(self.resolutions)
         return np.where(native_counts > 0, score, 0.), native_counts
 
     def decision_function(self, observations):

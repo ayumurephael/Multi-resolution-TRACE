@@ -1,4 +1,4 @@
-"""Verified tensor-only checkpoint for MR-TRACE."""
+"""Verified tensor-only checkpoint for MR-TRACE(ZS)."""
 import hashlib
 import os
 from pathlib import Path
@@ -27,6 +27,6 @@ def load_weights(path=None):
         for chunk in iter(lambda: f.read(1024**2), b""):
             digest.update(chunk)
         if digest.hexdigest() != SHA256:
-            raise ValueError(f"MR-TRACE checksum mismatch for {path}")
+            raise ValueError(f"MR-TRACE(ZS) checksum mismatch for {path}")
         f.seek(0)
         return torch.load(f, map_location="cpu", weights_only=True)

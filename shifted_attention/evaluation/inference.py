@@ -128,10 +128,10 @@ class Predictor:
             raise ValueError("Export parameter count differs from its declared model")
         self.model.to(self.device).eval().requires_grad_(False)
 
-    def outer_scores(self, observations, grid="six", *, mode="level", overlap=12):
+    def outer_scores(self, observations, grid="six"):
         """Full-file context expansion. No labels, file name, reference prefix or timestamps."""
         from .softplus import SixScaleSoftplus
-        return SixScaleSoftplus(self.model, grid=grid, mode=mode, overlap=overlap).score_with_coverage(observations)
+        return SixScaleSoftplus(self.model, grid=grid).score_with_coverage(observations)
 
     @torch.inference_mode()
     def window(self, series, time, stats, *, tasks="both"):

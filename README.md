@@ -1,44 +1,45 @@
-# MR-TRACE
+# MR-TRACE(ZS)
 
-[Hugging Face weights](https://huggingface.co/ayumurephael/MR-TRACE-19k) · [GitHub release](https://github.com/ayumurephael/Multi-resolution-TRACE/releases/tag/mr-trace-19k) · [评测与复现](BENCHMARKS.md)
+[Model card](https://huggingface.co/ayumurephael/MR-TRACE-19k) · [19k checkpoint](https://github.com/ayumurephael/Multi-resolution-TRACE/releases/tag/mr-trace-19k) · [TSB-AD submission](https://github.com/thedatumorg/TSB-AD/pull/108) · [评测与复现](BENCHMARKS.md)
 
-MR-TRACE combines three internal temporal resolutions with cross-channel attention and adaptive feature fusion. One fine-resolution decoder produces anomaly logits. A recurrent reader ranks candidate root causes. The released checkpoint contains all **33,161,345** parameters at step 19,000, including the auxiliary reconstruction head. The anomaly detection path uses **23,176,951** parameters.
+MR-TRACE(ZS) is a zero-shot detector for multivariate time series. It uses frozen weights and requires no fine-tuning on the target dataset. It combines three temporal resolutions, cross-channel attention and a fine-resolution decoder to produce one anomaly score per timestamp. A recurrent reader also ranks candidate root causes.
 
-## TSB-AD-M results
+The step 19,000 checkpoint contains **33,161,345 parameters** including the reconstruction head. The anomaly detection path uses **23,176,951 parameters**.
 
-MR-TRACE at step 19,000 achieved **48.7658% VUS-PR** across all **180 multivariate evaluation series**. [TSB-AD PR #108](https://github.com/thedatumorg/TSB-AD/pull/108) reports the following file-wise means. Each series carries equal weight, and higher values are better for all nine metrics.
+## TSB-AD-M
+
+MR-TRACE(ZS) achieved **55.7912% VUS-PR** on the **180 multivariate evaluation series**. Each row reports the mean over files. Higher values are better for all nine metrics.
 
 | Metric | Mean (0–1) | Mean (%) |
 |:--|--:|--:|
-| VUS-PR ↑ | **0.487658** | **48.7658%** |
-| VUS-ROC ↑ | 0.867460 | 86.7460% |
-| AUC-PR ↑ | 0.460150 | 46.0150% |
-| AUC-ROC ↑ | 0.852769 | 85.2769% |
-| Standard-F1 ↑ | 0.495022 | 49.5022% |
-| PA-F1 ↑ | 0.654106 | 65.4106% |
-| Event-based-F1 ↑ | 0.561440 | 56.1440% |
-| R-based-F1 ↑ | 0.468844 | 46.8844% |
-| Affiliation-F ↑ | 0.859746 | 85.9746% |
+| VUS-PR ↑ | **0.557912** | **55.7912%** |
+| VUS-ROC ↑ | 0.884881 | 88.4881% |
+| AUC-PR ↑ | 0.534383 | 53.4383% |
+| AUC-ROC ↑ | 0.874146 | 87.4146% |
+| Standard-F1 ↑ | 0.568170 | 56.8170% |
+| PA-F1 ↑ | 0.730998 | 73.0998% |
+| Event-based-F1 ↑ | 0.652042 | 65.2042% |
+| R-based-F1 ↑ | 0.543618 | 54.3618% |
+| Affiliation-F ↑ | 0.881644 | 88.1644% |
 
-The evaluation used the [TSB-AD multivariate runner](https://github.com/ayumurephael/TSB-AD/blob/4bb719fb46afb2f2f1952ac58420c9b5211a4e2a/benchmark_exp/Run_Detector_M.py) and the benchmark's unchanged `get_metrics` function. [Per-file metrics (CSV)](https://github.com/ayumurephael/TSB-AD/blob/4bb719fb46afb2f2f1952ac58420c9b5211a4e2a/benchmark_exp/leaderboard_results/Multi_MR-TRACE.csv) · [Reproduction command](https://github.com/thedatumorg/TSB-AD/pull/108)
+[Per-file results (CSV)](https://github.com/ayumurephael/TSB-AD/blob/2f1dde402ded4b2e8ca77703b7bd53e97c9bf102/benchmark_exp/leaderboard_results/Multi_MR-TRACE%28ZS%29.csv) · [Benchmark runner](https://github.com/ayumurephael/TSB-AD/blob/2f1dde402ded4b2e8ca77703b7bd53e97c9bf102/benchmark_exp/Run_Detector_M.py) · [Reproduction command](https://github.com/thedatumorg/TSB-AD/pull/108)
 
-## Multivariate inference
+## Run inference
 
-Install the project from this branch with `python -m pip install -e .`. The detector expects a finite float array with shape `[time, channels]`. Use a recent PyTorch version (tested on 2.10.0 with CUDA 12.8). Run on CPU or a CUDA GPU, with TF32 matrix multiplication disabled.
+Install this branch with `python -m pip install -e .`. Pass a finite array with shape `[time, channels]`. The detector uses a CUDA device when available and otherwise runs on CPU.
 
 ```python
 import numpy as np
 from shifted_attention.evaluation.mr_trace import score
 
 x = np.load("observations.npy", allow_pickle=False)
-scores = score(x)                              # default level, 12d
-dual = score(x, mode="dual", overlap=4)        # both paths, 4d
-assert scores.shape == dual.shape == (len(x),)
+scores = score(x)
+assert scores.shape == (len(x),)
 ```
 
-`mode` accepts `"level"` or `"dual"`. Both accept `overlap=4` and `overlap=12`. The first call verifies and caches [MR-TRACE-19k.pt](https://huggingface.co/ayumurephael/MR-TRACE-19k/resolve/cff2bb61be856053e5ef4a25f643ea2dd8b5c0e8/MR-TRACE-19k.pt). For offline use, set `MR_TRACE_WEIGHTS` or pass `checkpoint=` with a local file. SHA-256 is `85345840f028b3f69b71c7d76c20a6371bf96e2a52eed863c62e785046783324`.
+Higher scores indicate stronger anomaly evidence. The detector builds six temporal views of the recording and runs the same network on overlapping windows of each view. It maps the window outputs back to the input timestamps and combines them into a single float64 vector.
 
-The model sees six views of a complete recording, each built directly from blocks of 1, 2, 4, 8, 16 or 32 observations. It averages logits from overlapping inference windows on each view. It then applies Softplus and takes the maximum of all activated scores whose support contains an original timestamp. The native level view keeps its point scores. The output is the arithmetic mean across views. In dual mode, first differences of the block means follow the same process with anchors halfway between neighboring centers. The two raw path means are added. This needs at least 33 observations. Both settings score retrospective recordings and may use later observations.
+The first call downloads and verifies [MR-TRACE-19k.pt](https://huggingface.co/ayumurephael/MR-TRACE-19k/resolve/cff2bb61be856053e5ef4a25f643ea2dd8b5c0e8/MR-TRACE-19k.pt). To reuse local weights, pass `score(x, checkpoint="models/MR-TRACE-19k.pt")` or set `MR_TRACE_WEIGHTS`. The expected SHA-256 is `85345840f028b3f69b71c7d76c20a6371bf96e2a52eed863c62e785046783324`.
 
 ## Architecture and training
 

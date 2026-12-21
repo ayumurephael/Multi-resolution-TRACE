@@ -127,7 +127,7 @@ def run(args):
                 from .tsb_grid import run_grid
                 return run_grid(args, predictor, grid)
             if predictor.is_mr:
-                raise ValueError("Multi-resolution TRACE requires --outer-grid six or native")
+                raise ValueError("Multi-resolution TRACE does not support the legacy grid. Use --outer-grid six.")
         elif grid not in ("auto", "legacy"):
             raise ValueError("External Softplus grids require a neural checkpoint")
         if getattr(args, "predict_only", False):

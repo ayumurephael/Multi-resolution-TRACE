@@ -265,7 +265,47 @@ class GainMultiResolutionConfig(MultiResolutionConfig):
         return super().from_checkpoint(config)
 
 
+@dataclass(frozen=True)
+class JointConfig(GainMultiResolutionConfig):
+    """Complete occupancy + competition + fixed-mass model and its matched controls."""
+    expected_architecture: ClassVar[str] = "mrtrace-occupancy-research-v1"
+    architecture_id: str = expected_architecture
+    occupancy: bool = True
+    route_refinement: str = "fixed_mass_v1"
+    scale_features: bool = True
+    readout: str = "conditional_projection"
+    projection_steps: int = 40
+    logit_limit: float = 12.
+    rms_divisor: float = 4.
+    clip_value: float = 30.
+    occupancy_bias: float = -1.
+    competition_log_mass: bool = True
+    receiver: str = "support_per_stream"
+    rca_rounds: int = 3
+    rca_training: str = "supervise_each"
+    rca_inference: str = "mean_probability"
+    joint_loss_version: str = "occupancy-pair-short-bce-v1"
+
+    def __post_init__(self):
+        super().__post_init__()
+        if (self.occupancy is not True or self.route_refinement not in
+                ("off", "fixed_mass_v1", "affinity_only", "gram_only") or
+                self.receiver not in ("support_per_stream","pre","post") or
+                self.readout not in ("conditional_projection","direct_mix","constant","fine") or
+                type(self.scale_features) is not bool or type(self.competition_log_mass) is not bool or
+                self.rca_training not in ("supervise_each","last") or
+                self.rca_inference not in ("mean_probability","last") or
+                type(self.rca_rounds) is not int or self.rca_rounds not in (1,2,3)):
+            raise ValueError("Unsupported occupancy model or ablation")
+        for key in ("projection_steps","logit_limit","rms_divisor","clip_value",
+                    "occupancy_bias","joint_loss_version"):
+            if getattr(self,key)!=getattr(JointConfig,key):
+                raise ValueError(f"Unknown joint numerical contract: {key}")
+
+
 def config_from_checkpoint(data):
+    if isinstance(data, dict) and data.get("architecture_id") == JointConfig.expected_architecture:
+        return JointConfig.from_checkpoint(data)
     if isinstance(data, dict) and data.get("architecture_id") == GainMultiResolutionConfig.expected_architecture:
         return GainMultiResolutionConfig.from_checkpoint(data)
     if isinstance(data, dict) and data.get("architecture_id") == MultiResolutionConfig.expected_architecture:

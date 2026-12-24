@@ -49,7 +49,7 @@ def _weights(log_beta, bias, top, denom):
 @triton.jit
 def _forward(Q, K, V, RX, EV, LAG, O, TOP, MASS, H, N, U, P, START,
              D: tl.constexpr, R: tl.constexpr, C: tl.constexpr, J: tl.constexpr,
-             F: tl.constexpr, SCALE: tl.constexpr):
+             F: tl.constexpr, SCALE: tl.constexpr, WITH_LSE: tl.constexpr):
     u, bh = tl.program_id(0), tl.program_id(1)
     b, h = bh // H, bh % H
     n, d = tl.arange(0, C), tl.arange(0, F)
@@ -71,7 +71,13 @@ def _forward(Q, K, V, RX, EV, LAG, O, TOP, MASS, H, N, U, P, START,
         origin = tl.where(hi == -float("inf"), 0., hi)
         rescale = tl.exp(high - origin)
         alpha = tl.exp(ell - origin[:, None])
-        acc = acc * rescale[:, None] + tl.dot(_rn(alpha), v, input_precision="tf32")
+        weight = _rn(alpha)
+        acc = acc * rescale[:, None] + tl.dot(weight, v, input_precision="tf32")
+        if WITH_LSE:
+            # Keep the residual mantissa of alpha for the competition VJP.
+            # Its delta must contract against the same weights as the lag
+            # derivative, otherwise shifts of all lag bins acquire a gradient.
+            acc += tl.dot(_rn(alpha-weight), v, input_precision="tf32")
         mass = mass * rescale + tl.sum(alpha, 1)
         high = hi
     den = tl.maximum(mass, 1.)
@@ -86,38 +92,46 @@ def _forward(Q, K, V, RX, EV, LAG, O, TOP, MASS, H, N, U, P, START,
 
 
 @triton.jit
-def _load_upstream(DO, O, TOP, MASS, ix, bh, n, d, u, U, N, D: tl.constexpr):
+def _load_upstream(DO, O, TOP, MASS, ix, bh, n, d, u, U, N, D: tl.constexpr,
+                   WITH_LSE: tl.constexpr):
     live = (n < N) & (u < U)
     mask = live[:, None] & (d[None, :] < D)
     g = tl.load(DO + ix, mask, other=0.).to(tl.float32)
     out = tl.load(O + ix, mask, other=0.)
-    delta = tl.sum(out * g, axis=1)
+    rounded = _rn(g)
+    delta = tl.sum(out * (rounded if WITH_LSE else g), axis=1)
     ridx = (bh * N + n) * U + u
     top = tl.load(TOP + ridx, live, other=0.)
     denom = tl.load(MASS + ridx, live, other=1.)
-    return _rn(g), delta, top, denom
+    return rounded, delta, top, denom
 
 
 @triton.jit
-def _local_vjp(q, k, v, g, delta, q_ok, v_ok, bias, top, denom, SCALE: tl.constexpr):
+def _local_vjp(q, k, v, g, delta, q_ok, v_ok, bias, top, denom, DLSE, row, live,
+               SCALE: tl.constexpr, WITH_LSE: tl.constexpr):
     lb = _affinity(q, k, q_ok, v_ok, SCALE)
     w = _weights(lb, bias, top, denom)
     d_time = w * (tl.dot(g, tl.trans(v), input_precision="tf32") - delta[:, None])
     d_time = tl.where(denom[:, None] > 0., d_time, 0.)
+    if WITH_LSE:
+        # A negative mass marks a single evidence token. Its context has zero
+        # Q/K derivative, but its *log partition* still carries competition.
+        h = tl.load(DLSE + row, live, other=0.).to(tl.float32)
+        d_time += w * h[:, None]
     summed = tl.sum(d_time, axis=0)
     d_score = d_time - tl.exp(lb) * summed[None, :]
     return _rn(d_score * SCALE), _rn(w), summed
 
 
 @triton.jit
-def _back_query(Q, K, V, RX, EV, LAG, O, TOP, MASS, DO, DQ, DB, H, N, U, P, START,
+def _back_query(Q, K, V, RX, EV, LAG, O, TOP, MASS, DO, DLSE, DQ, DB, H, N, U, P, START,
                 D: tl.constexpr, R: tl.constexpr, C: tl.constexpr, J: tl.constexpr,
-                F: tl.constexpr, BINS: tl.constexpr, SCALE: tl.constexpr):
+                F: tl.constexpr, BINS: tl.constexpr, SCALE: tl.constexpr, WITH_LSE: tl.constexpr):
     u, bh = tl.program_id(0), tl.program_id(1)
     b, h = bh // H, bh % H
     n, d = tl.arange(0, C), tl.arange(0, F)
     ix, q, q_ok = _rows(Q, RX, b, bh, u, n, d, N, U, D)
-    g, delta, top, denom = _load_upstream(DO, O, TOP, MASS, ix, bh, n, d, u, U, N, D)
+    g, delta, top, denom = _load_upstream(DO, O, TOP, MASS, ix, bh, n, d, u, U, N, D, WITH_LSE)
     dq = tl.full((C,F), 0., tl.float32)
     db = tl.full((BINS,), 0., tl.float32)
     bucket = tl.arange(0, BINS)
@@ -126,7 +140,8 @@ def _back_query(Q, K, V, RX, EV, LAG, O, TOP, MASS, DO, DQ, DB, H, N, U, P, STAR
         k, v, v_ok = _columns(K, V, EV, b, bh, t, d, P, D)
         idx = tl.minimum(R, tl.maximum(-R, START + u - t)) + R
         bias = tl.load(LAG + h*(2*R+1) + idx)
-        a, _, summed = _local_vjp(q,k,v,g,delta,q_ok,v_ok,bias,top,denom,SCALE)
+        a, _, summed = _local_vjp(q,k,v,g,delta,q_ok,v_ok,bias,top,denom,
+                                  DLSE,(bh*N+n)*U+u,n<N,SCALE,WITH_LSE)
         dq += tl.dot(a, k, input_precision="tf32")
         db += tl.sum(tl.where(idx[:,None] == bucket[None,:], summed[:,None], 0.), axis=0)
     tl.store(DQ + ix, dq, (n[:,None] < N) & (d[None,:] < D))
@@ -134,9 +149,9 @@ def _back_query(Q, K, V, RX, EV, LAG, O, TOP, MASS, DO, DQ, DB, H, N, U, P, STAR
 
 
 @triton.jit
-def _back_evidence(Q, K, V, RX, EV, LAG, O, TOP, MASS, DO, DK, DV, H, N, U, P, START,
+def _back_evidence(Q, K, V, RX, EV, LAG, O, TOP, MASS, DO, DLSE, DK, DV, H, N, U, P, START,
                    D: tl.constexpr, R: tl.constexpr, C: tl.constexpr, J: tl.constexpr,
-                   F: tl.constexpr, GROUP: tl.constexpr, SCALE: tl.constexpr):
+                   F: tl.constexpr, GROUP: tl.constexpr, SCALE: tl.constexpr, WITH_LSE: tl.constexpr):
     block, bh, group = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     b, h = bh // H, bh % H
     n, d = tl.arange(0,C), tl.arange(0,F)
@@ -146,10 +161,11 @@ def _back_evidence(Q, K, V, RX, EV, LAG, O, TOP, MASS, DO, DK, DV, H, N, U, P, S
     dv = tl.full((J,F), 0., tl.float32)
     for u in range(group*GROUP, tl.minimum((group+1)*GROUP, U)):
         ix, q, q_ok = _rows(Q, RX, b, bh, u, n, d, N, U, D)
-        g, delta, top, denom = _load_upstream(DO, O, TOP, MASS, ix, bh, n, d, u, U, N, D)
+        g, delta, top, denom = _load_upstream(DO, O, TOP, MASS, ix, bh, n, d, u, U, N, D, WITH_LSE)
         idx = tl.minimum(R, tl.maximum(-R, START + u - t)) + R
         bias = tl.load(LAG + h*(2*R+1) + idx)
-        a, w, _ = _local_vjp(q,k,v,g,delta,q_ok,v_ok,bias,top,denom,SCALE)
+        a, w, _ = _local_vjp(q,k,v,g,delta,q_ok,v_ok,bias,top,denom,
+                             DLSE,(bh*N+n)*U+u,n<N,SCALE,WITH_LSE)
         dk += tl.dot(tl.trans(a), q, input_precision="tf32")
         dv += tl.dot(tl.trans(w), g, input_precision="tf32")
     ix_out = (((bh*tl.cdiv(U,GROUP)+group)*P+t[:,None])*D + d[None,:])
@@ -160,7 +176,7 @@ def _back_evidence(Q, K, V, RX, EV, LAG, O, TOP, MASS, DO, DK, DV, H, N, U, P, S
 
 class _Slot(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, v, rx, ev, lag, start, key_tile):
+    def forward(ctx, q, k, v, rx, ev, lag, start, key_tile, with_lse):
         b,h,n,u,d = q.shape
         p = k.shape[-2]
         with torch.cuda.device(q.device):
@@ -172,14 +188,17 @@ class _Slot(torch.autograd.Function):
             warps = 8 if c >= 64 else 4
             spec = (d,lag.shape[-1]//2,c,j,f)
             _forward[(u,b*h)](q,k,v,rx,ev,lag,out,top,mass,h,n,u,p,start,
-                              *spec,d**-.5,num_warps=warps)
+                              *spec,d**-.5,with_lse,num_warps=warps)
             ctx.save_for_backward(q,k,v,rx,ev,lag,out,top,mass)
             ctx.schedule = start,spec,warps
+            # MASS encodes the one-evidence fast path using its sign.
+            if with_lse:
+                return out.to(q.dtype), top + mass.abs().log()
             return out.to(q.dtype)
 
     @staticmethod
     @once_differentiable
-    def backward(ctx, grad_out):
+    def backward(ctx, grad_out, grad_lse=None):
         q,k,v,rx,ev,lag,out,top,mass = ctx.saved_tensors
         start,spec,warps = ctx.schedule
         b,h,n,u,d = q.shape
@@ -188,21 +207,23 @@ class _Slot(torch.autograd.Function):
             g = grad_out.contiguous()
             dq = torch.empty_like(q)
             db = torch.empty((b,h,u,lag.shape[-1]), device=q.device, dtype=torch.float32)
-            common = (q,k,v,rx,ev,lag,out,top,mass,g)
+            with_lse = grad_lse is not None
+            dlse = grad_lse.contiguous() if with_lse else top
+            common = (q,k,v,rx,ev,lag,out,top,mass,g,dlse)
             _back_query[(u,b*h)](*common,dq,db,h,n,u,p,start,*spec,
-                                 triton.next_power_of_2(lag.shape[-1]),d**-.5,num_warps=warps)
+                                 triton.next_power_of_2(lag.shape[-1]),d**-.5,with_lse,num_warps=warps)
             # Fixed-order partials eliminate contended floating point atomics on shared K/V.
             # Size is O(B H ceil(U/group) P d), independent of channel count.
             group = min(32, max(4, triton.next_power_of_2(u)//8))
             groups = triton.cdiv(u,group)
             tmp = torch.empty((2,b,h,groups,p,d),device=q.device,dtype=torch.float32)
             _back_evidence[(triton.cdiv(p,spec[3]),b*h,groups)](
-                *common,tmp[0],tmp[1],h,n,u,p,start,*spec,group,d**-.5,num_warps=warps)
+                *common,tmp[0],tmp[1],h,n,u,p,start,*spec,group,d**-.5,with_lse,num_warps=warps)
             sums = tmp.sum(3) if groups > 1 else tmp.squeeze(3)
             dk,dv = sums.unbind(0)
-            return dq, dk.to(k.dtype), dv.to(v.dtype), None, None, db.sum((0,2)).to(lag.dtype), None,None
+            return dq, dk.to(k.dtype), dv.to(v.dtype), None, None, db.sum((0,2)).to(lag.dtype), None,None,None
 
 
-def triton_slot(q,k,v,rx,ev,lag,start,key_tile):
+def triton_slot(q,k,v,rx,ev,lag,start,key_tile,with_lse=False):
     return _Slot.apply(q.contiguous(),k.contiguous(),v.contiguous(),rx.contiguous(),
-                       ev.contiguous(),lag.contiguous(),start,key_tile)
+                       ev.contiguous(),lag.contiguous(),start,key_tile,with_lse)

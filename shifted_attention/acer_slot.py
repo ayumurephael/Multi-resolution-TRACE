@@ -34,11 +34,15 @@ def _tile_terms(q, k, rx, ev, lag, p0, v0):
     return log_beta, log_beta + lag[:, index][None, :, None], valid, index
 
 
-def _dense(q, k, v, rx, ev, lag, start):
+def _dense(q, k, v, rx, ev, lag, start, with_lse=False):
     _, scores, valid, _ = _tile_terms(q, k, rx, ev, lag, start, 0)
     safe = torch.where(valid.any(-1, keepdim=True), scores, 0.)
     weights = safe.softmax(-1).masked_fill(~valid, 0.)
-    return torch.einsum("bhnuv,bhvd->bhnud", weights, v)
+    ctx = torch.einsum("bhnuv,bhvd->bhnud", weights, v)
+    if with_lse:
+        lse = torch.where(valid.any(-1), safe.logsumexp(-1), 0.)
+        return ctx, lse
+    return ctx
 
 
 def slot_reference(q, k, v, query_valid, evidence_valid, lag_table, query_start=0):
@@ -59,7 +63,7 @@ class _Tiled(torch.autograd.Function):
     """Bounded working set: each score tile spans all N but at most 16 target times."""
 
     @staticmethod
-    def forward(ctx, q, k, v, rx, ev, lag, start, key_tile):
+    def forward(ctx, q, k, v, rx, ev, lag, start, key_tile, with_lse):
         out = torch.zeros_like(q)
         max_row = torch.zeros_like(q[..., 0])
         sum_row = torch.ones_like(max_row)
@@ -83,11 +87,11 @@ class _Tiled(torch.autograd.Function):
             out[..., u, :] = accum / sum_row[..., u, None]
         ctx.save_for_backward(q, k, v, rx, ev, lag, max_row, sum_row, out)
         ctx.start, ctx.key_tile = start, key_tile
-        return out
+        return (out, max_row + sum_row.log()) if with_lse else out
 
     @staticmethod
     @once_differentiable
-    def backward(ctx, gradient):
+    def backward(ctx, gradient, grad_lse=None):
         q, k, v, rx, ev, lag, top, mass, out = ctx.saved_tensors
         dq, dk, dv, db = (torch.zeros_like(x) for x in (q, k, v, lag))
         multiple = (ev.sum(-1) > 1)[:, None, None, None, None]
@@ -101,7 +105,11 @@ class _Tiled(torch.autograd.Function):
                         x, k[..., j, :], rx[..., u], ev[:, j], lag, ctx.start + u.start, j.start)
                     w = (ell - top[..., u, None]).exp() / mass[..., u, None]
                     gv = torch.einsum("bhnud,bhvd->bhnuv", g, v[..., j, :])
+                    # d logsumexp(log_beta + lag) / d log_beta = alpha.
+                    # A singleton evidence axis removes only the content derivative.
                     d_time = torch.where(multiple, w * (gv - delta[..., None]), 0.)
+                    if grad_lse is not None:
+                        d_time = d_time + w * grad_lse[..., u, None]
                     sum_channels = d_time.sum(2)
                     da = d_time - log_beta.exp() * sum_channels[:, :, None]
                     dq[..., u, :] += scale * torch.einsum("bhnuv,bhvd->bhnud", da, k[..., j, :])
@@ -109,7 +117,7 @@ class _Tiled(torch.autograd.Function):
                     dv[..., j, :] += torch.einsum("bhnuv,bhnud->bhvd", w, g)
                     db.scatter_add_(1, idx.flatten().expand(q.shape[1], -1),
                                     sum_channels.sum(0).flatten(1))
-        return dq, dk, dv, None, None, db, None, None
+        return dq, dk, dv, None, None, db, None, None, None
 
 
 def slot_attention(q, k, v, query_valid, evidence_valid, lag_table, query_start=0,
@@ -130,4 +138,69 @@ def slot_attention(q, k, v, query_valid, evidence_valid, lag_table, query_start=
     dtype = torch.float64 if q.dtype == torch.float64 else torch.float32
     with torch.autocast(q.device.type, enabled=False):
         return _Tiled.apply(q.to(dtype), k.to(dtype), v.to(dtype), query_valid, evidence_valid,
-                            lag_table.to(dtype), query_start, key_tile).to(q.dtype)
+                            lag_table.to(dtype), query_start, key_tile, False).to(q.dtype)
+
+
+def strength_offset(rx, ev, lag, start=0):
+    """log N_u - logsumexp_v b[u-v] and the mask for meaningful competition.
+
+    Collapse evidence into the clipped lag table's (2R+1) bins exactly. A prefix
+    sum counts valid evidence in the two tails and each interior singleton bin.
+    This small differentiable prior is shared by all receiver strips and rounds.
+    No [U,P] table is needed, even when U spans the whole record.
+    """
+    r, p = lag.size(1) // 2, ev.size(1)
+    target = torch.arange(start, start + rx.size(-1), device=rx.device)[:, None]
+    v = target + r - torch.arange(2*r+1, device=rx.device)
+    lo, hi = v.clamp(0, p), (v + 1).clamp(0, p)
+    lo[:, -1] = 0
+    hi[:, 0] = p
+    cumulative = torch.nn.functional.pad(ev.cumsum(1, dtype=torch.int32), (1, 0))
+    counts = cumulative[:, hi] - cumulative[:, lo]
+    log_count = counts.clamp_min(1).to(lag.dtype).log().masked_fill(counts == 0, -torch.inf)
+    present = ev.any(1)
+    prior = lag[None, :, None, :] + log_count[:, None]
+    normalizer = torch.where(present[:, None, None, None], prior, 0.).logsumexp(-1)
+    n = rx.sum(1, keepdim=True)
+    offset = n.clamp_min(1).to(lag.dtype).log()[:, None] - normalizer[:, :, None]
+    # For N=1 the exact log mass is zero for every head. Eliminate cancellation.
+    live = (rx & (n > 1) & present[:, None, None])[:, None]
+    return offset, live
+
+
+def slot_with_mass(q, k, v, query_valid, evidence_valid, lag_table, query_start=0,
+                   *, backend="auto", key_tile=32, offset_and_mask=None):
+    """Return the original slot context and D = log(N sum_v prior_v beta_iv).
+
+    The second result stays FP32 (FP64 for derivative tests). Gradients of its
+    first log partition are accumulated in the streamed attention VJP. The
+    clipped-lag partition contributes its own negative VJP through autograd.
+    """
+    rx, ev = query_valid, evidence_valid
+    _check(q, k, v, rx, ev, lag_table, query_start)
+    if key_tile < 1 or backend not in ("auto", "dense", "tiled", "triton"):
+        raise ValueError("invalid slot attention backend or tile size")
+    dtype = torch.float64 if q.dtype == torch.float64 else torch.float32
+    with torch.autocast(q.device.type, enabled=False):
+        lag = lag_table.to(dtype)
+        if offset_and_mask is None:
+            offset_and_mask = strength_offset(rx, ev, lag, query_start)
+        offset, live = offset_and_mask
+        if backend == "auto":
+            backend = ("triton" if q.is_cuda and q.dtype in (torch.float32, torch.bfloat16)
+                       and q.size(2) <= 128 and q.size(-1) <= 128 and lag.size(1) <= 33
+                       and torch.cuda.get_device_capability(q.device)[0] >= 8 else "tiled")
+        if backend == "triton":
+            if (not q.is_cuda or q.dtype not in (torch.float32, torch.bfloat16)
+                    or q.size(2) > 128 or q.size(-1) > 128 or lag.size(1) > 33
+                    or torch.cuda.get_device_capability(q.device)[0] < 8):
+                raise ValueError("CUDA slot requires SM80+, FP32/BF16, N<=128, D<=128, lag<=33")
+            from .acer_slot_triton import triton_slot
+            ctx, lse = triton_slot(q, k, v, rx, ev, lag, query_start, key_tile, with_lse=True)
+        else:
+            args = q.to(dtype), k.to(dtype), v.to(dtype), rx, ev, lag, query_start
+            if backend == "dense":
+                ctx, lse = _dense(*args, with_lse=True)
+            else:
+                ctx, lse = _Tiled.apply(*args, key_tile, True)
+        return ctx.to(q.dtype), torch.where(live, lse + offset, 0.)

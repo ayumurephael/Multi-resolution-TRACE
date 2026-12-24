@@ -266,8 +266,34 @@ def tokenize_at(net,x,seen,clock,rows,d):
     return tokens,valid,obs,pos,t,rm
 
 
+def _can_share_encoder(net,valid):
+    """Only combine two small paths when the per-rank budget permits their joint shape."""
+    b,n,p = valid.shape
+    rows = p * net.config.patch_width
+    if not (net.training and getattr(net,"pack_encoders",True)
+            and b <= 2 and rows <= 2048 and 2*b*n*rows <= 131072):
+        return False
+    # Do not trade a saved forward launch for an extra backward recomputation.
+    previous = activation_policy(net.config,b,n,p,net.activation_extra_gib)
+    packed = activation_policy(net.config,2*b,n,p,net.activation_extra_gib)
+    return not ((packed.block and not previous.block) or (packed.tile and not previous.tile))
+
+
+def _batch_encode(net,left,right):
+    """Two independent streams on the batch axis. Right-padding is never a key or query."""
+    x,q,k = left
+    y,r,s = right
+    pad = x.shape[2]-y.shape[2]
+    if pad:
+        y = F.pad(y,(0,0,0,pad))
+        r,s = F.pad(r,(0,pad)),F.pad(s,(0,pad))
+    h = net.encode(torch.cat((x,y),0),torch.cat((q,r),0),torch.cat((k,s),0))
+    # Return the original lengths for ATF, evidence generation and reconstruction.
+    return h[:len(x)],h[len(x):,:,:right[0].shape[2]].contiguous()
+
+
 def forward(net,values,observed,time,channel_valid,row_valid,reconstruction_mask,
-            reconstruction_only,tasks):
+            reconstruction_only,tasks,view=None,return_blocks=False):
     if tasks not in ("both","rca","tsad"):
         raise ValueError("Unknown tasks")
     if tasks != "tsad" and not hasattr(net, "acer_q"):
@@ -277,25 +303,92 @@ def forward(net,values,observed,time,channel_valid,row_valid,reconstruction_mask
     if reconstruction_mask is not None and not net.config.aux_reconstruction:
         raise ValueError("Reconstruction unavailable on export")
     x,seen,clock,rows = prepare(values,observed,time,channel_valid,row_valid)
-    native = tokenize_at(net,x,seen,clock,rows,1)
+    joint = getattr(net.config, "occupancy", False)
+    if joint:
+        from .raw_views import make_view, masked_view
+        from .occupancy import bounded
+        raw = x, seen, clock, rows
+        options = {} if view is None else view
+        if options.get("rate",1) != 1 and (tasks != "tsad" or reconstruction_mask is not None):
+            raise ValueError("External grids are reserved for clean detection")
+        if options.get("reference") is not None and (tasks != "rca" or reconstruction_mask is not None):
+            raise ValueError("Independent/history reference is restricted to localization")
+        dtype = net.scale_meta.weight.dtype
+
+        def add_meta(tokens, valid, meta):
+            if not net.config.scale_features:
+                return tokens
+            residual = net.scale_meta(meta.to(dtype)).to(tokens.dtype)
+            return (tokens+residual).masked_fill(~valid[...,None], 0.)
+
+        if not reconstruction_only:
+            if "paired_native" in options:
+                if (tasks != "tsad" or reconstruction_mask is not None
+                        or set(options) != {"paired_native","rate"} or options["rate"] == 1):
+                    raise ValueError("Only equal-grid clean TSAD pairs can share a call")
+                from .raw_views import stack_pair
+                native_raw = prepare(*options["paired_native"],None)
+                grid = stack_pair(make_view(*native_raw), make_view(*raw,rate=options["rate"]))
+            else:
+                grid = make_view(*raw, **options)
+            x,seen,clock,rows = grid.x.to(dtype),grid.seen,grid.time,grid.rows
+    if not joint or not reconstruction_only:
+        native = tokenize_at(net,x,seen,clock,rows,1)
     out = {}
+    masked_data = masked_encoding = None
+    if joint and reconstruction_mask is not None:
+        def masked_tokens():
+            # The masked branch starts from raw rows. Neither normalization
+            # statistics nor tokens nor support metadata come from the clean view.
+            raw_x,raw_seen,raw_clock,raw_rows = raw
+            masked = masked_view(raw_x,raw_seen,reconstruction_mask)
+            mt,mv,_,mp,_,_ = tokenize_at(net,masked.x.to(dtype),masked.visible,raw_clock,raw_rows,1)
+            return masked,add_meta(mt,mv,masked.metadata),mp
     if not reconstruction_only:
         masks,obs,features,clocks,valid_clocks,points = {},{},{},{},{},{}
+        coarse = None
         for d in SCALES:
             tok,m,obs[d],_,t,rm = native if d==1 else tokenize_at(net,x,seen,clock,rows,d)
+            if joint:
+                tok = add_meta(tok,m,grid.metadata[d])
             masks[d] = m
             if not net.atf.fine_only:
                 points[d] = (t,rm)
             clocks[d],valid_clocks[d] = centers(clock,rows,d*net.config.patch_width)
-            features[d] = net.encode(tok,m,m)
+            if joint and d == 1 and reconstruction_mask is not None and _can_share_encoder(net,m):
+                masked_data = masked_tokens()
+                masked,mt,mp = masked_data
+                query = masked.query_valid
+                right = net._masked_inputs(mt,query,reconstruction_mask & query,raw[2],raw[3],
+                                           mp,(-raw[0].size(-1)) % net.config.patch_width)
+                features[1],masked_encoding = _batch_encode(net,(tok,m,m),right)
+            elif joint and d == 8 and _can_share_encoder(net,m):
+                # Keep positions computed on each scale's own clock. Pad only
+                # after position encoding and after the scale metadata residual.
+                coarse = (tok,m,m)
+            elif d == 32 and coarse is not None:
+                features[8],features[32] = _batch_encode(net,coarse,(tok,m,m))
+            else:
+                features[d] = net.encode(tok,m,m)
         remat = activation_policy(net.config,*masks[1].shape,net.activation_extra_gib).decoder
         enhanced = net.atf(features,masks,clocks,valid_clocks,net._run,remat,tasks=="rca")
         fine,E = net.point_evidence(enhanced[1],obs[1],remat,need_tsad=tasks!="rca",
                                     need_rca=tasks!="tsad")
         if tasks != "tsad":
-            out["root_logits"],out["root_valid"] = net.root_from_evidence(
-                enhanced[1],E,masks[1],remat)
-        if tasks != "rca" and net.atf.fine_only:
+            if joint:
+                out.update(net.joint_root(features[1],enhanced[1],E,masks[1],remat,
+                                          return_blocks=return_blocks))
+            else:
+                out["root_logits"],out["root_valid"] = net.root_from_evidence(
+                    enhanced[1],E,masks[1],remat)
+        if tasks != "rca" and joint:
+            logits = fine[:,:x.shape[-1]]
+            out["anomaly_raw"] = logits
+            work = logits if logits.dtype == torch.float64 else logits.float()
+            out["anomaly_logits"] = bounded(work, net.config.logit_limit)
+            out["anomaly_valid"] = seen.any(1)
+            out["rho"],out["span"] = grid.rho,grid.span
+        elif tasks != "rca" and net.atf.fine_only:
             # Keep the raw fine logit. Only the external full-file scorer applies
             # Softplus, after overlapping-window averaging and interpolation.
             out["anomaly_logits"] = fine[:, :values.shape[1]]
@@ -313,7 +406,13 @@ def forward(net,values,observed,time,channel_valid,row_valid,reconstruction_mask
                 supports.append(native_ok & ok[:,0])
             out["anomaly_logits"],out["anomaly_valid"] = equivalent(
                 torch.stack(logits,-1),torch.stack(supports,-1))
-    if reconstruction_mask is not None:
+    if reconstruction_mask is not None and joint:
+        masked,tok,pos = masked_data if masked_data is not None else masked_tokens()
+        out["reconstruction_sse"] = net._reconstruction_sum(
+            tok,masked.query_valid,reconstruction_mask,masked.target,
+            masked.loss_observed_pad,raw[2],raw[3],pos,encoded=masked_encoding)
+        out["reconstruction_count"] = masked.count
+    elif reconstruction_mask is not None:
         # _reconstruction_sum replaces the whole selected native embedding, including
         # statistics, before encoding; it cannot read the clean multiscale cache.
         tok,m,obs_pad,pos,_,_ = native

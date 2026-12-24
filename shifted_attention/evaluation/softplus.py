@@ -29,6 +29,8 @@ class SixScaleSoftplus:
     """Use all six views for MR-TRACE(ZS). Older architectures support a native ablation."""
 
     def __init__(self, model, *, grid="six"):
+        if getattr(model.config, "occupancy", False):
+            raise ValueError("Occupancy models require evaluation.occupancy.detect")
         if model.training:
             raise ValueError("Call model.eval() before scoring")
         self.model = model

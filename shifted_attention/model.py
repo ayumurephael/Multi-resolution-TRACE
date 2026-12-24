@@ -253,19 +253,27 @@ class SRSA(nn.Module):
         logits = self.point_score(summarised).reshape(b,p*w)
         return torch.where(valid.any(-1).reshape(b,p*w), logits, 0.0)
 
-    def _reconstruction_sum(self,tokens,valid,selected,values,observed_pad,time,row_valid,pos):
-        if selected.shape != valid.shape or selected.dtype != torch.bool:
-            raise ValueError("reconstruction mask must be boolean [B,C,P]")
-        selected = selected & valid
+    def _masked_inputs(self,tokens,valid,selected,time,row_valid,pos,pad):
         w = self.config.patch_width
-        pad = (-values.shape[1]) % w
         if (pos is None or (torch.is_grad_enabled() and time.requires_grad)
                 or (row_valid is not None and row_valid.dtype != torch.bool)):
             # Use the original graph for differentiable clocks or noncanonical row masks.
             rows = torch.ones_like(time,dtype=torch.bool) if row_valid is None else row_valid
             pos = patch_positions(F.pad(time,(0,pad)),F.pad(rows,(0,pad)),w,tokens.shape[-1])
         masked = (pos[:,None].to(tokens.dtype) + self.mask_embedding.to(tokens.dtype))
-        memory = self.encode(torch.where(selected[...,None],masked,tokens), valid, valid & ~selected)[selected]
+        return torch.where(selected[...,None],masked,tokens), valid, valid & ~selected
+
+    def _reconstruction_sum(self,tokens,valid,selected,values,observed_pad,time,row_valid,pos,*,encoded=None):
+        if selected.shape != valid.shape or selected.dtype != torch.bool:
+            raise ValueError("reconstruction mask must be boolean [B,C,P]")
+        selected = selected & valid
+        w = self.config.patch_width
+        pad = (-values.shape[1]) % w
+        if encoded is None:
+            encoded = self.encode(*self._masked_inputs(tokens,valid,selected,time,row_valid,pos,pad))
+        elif encoded.shape != (*valid.shape,self.config.final_width):
+            raise ValueError("Pre-encoded reconstruction stream has an unexpected shape")
+        memory = encoded[selected]
         observed = observed_pad.unflatten(-1,(-1,w))[selected]
         target = F.pad(values.transpose(1,2),(0,pad)).unflatten(-1,(-1,w))[selected]
         def reconstruct(x,y,measured):
@@ -351,11 +359,26 @@ class SRSAACER(SRSA):
             if not fine_only:
                 self.coarse = nn.ModuleDict({str(d):ExtraDecoder(self) for d in (8,32)})
             self.atf = Fusion(cfg.stream_width, cfg.fusion_mode, fine_only=fine_only)
+            if getattr(cfg, "occupancy", False):
+                from . import occupancy, joint_rca
+                occupancy.install(self)
+                joint_rca.install(self)
 
     def _tokenize_with_positions(self, values, observed, time, channel_valid, row_valid):
         if hasattr(self, "atf"):
             from .multiresolution import prepare, tokenize_at
-            return tokenize_at(self,*prepare(values,observed,time,channel_valid,row_valid),1)[:4]
+            data = prepare(values, observed, time, channel_valid, row_valid)
+            if getattr(self.config, "occupancy", False):
+                from .raw_views import make_view
+                grid = make_view(*data)
+                dtype = self.scale_meta.weight.dtype
+                tokens, valid, obs, pos = tokenize_at(
+                    self, grid.x.to(dtype), grid.seen, grid.time, grid.rows, 1)[:4]
+                if self.config.scale_features:
+                    residual = self.scale_meta(grid.metadata[1].to(dtype))
+                    tokens = masked_rows(tokens + residual.to(tokens.dtype), valid)
+                return tokens, valid, obs, pos
+            return tokenize_at(self, *data, 1)[:4]
         return super()._tokenize_with_positions(values,observed,time,channel_valid,row_valid)
 
     def _build_heads(self,cfg,s,d,w):
@@ -509,8 +532,13 @@ class SRSAACER(SRSA):
                 updated = candidate + update*(hidden-candidate)
         return updated.reshape_as(memory)
 
-    def _trace_receiver(self, H, q0, context, memory, valid):
-        gated = self.acer_gate(q0).sigmoid() * context
+    def _trace_receiver(self, H, q0, context, memory, valid, strength=None):
+        logits = self.acer_gate(q0)
+        if strength is not None:
+            with torch.autocast(H.device.type, enabled=False):
+                dtype = torch.float64 if H.dtype == torch.float64 else torch.float32
+                logits = logits.to(dtype) + self.acer_competition(strength.to(dtype))
+        gated = logits.sigmoid() * context
         injected = masked_rows(H+self.acer_out(gated), valid)
         x = masked_rows(self.gru_norm(injected), valid)
         memory = masked_rows(self._trace_gru(x, memory), valid)
@@ -550,8 +578,18 @@ class SRSAACER(SRSA):
                                     rematerialize=remat)
                           for a in range(0,H.shape[2],step)],dim=-1)
 
+    def joint_root(self, pre, post, E, valid, remat=False, *, return_blocks=False):
+        """Use the full-system evidence with independently blended receiver features."""
+        from .joint_rca import root_output
+        return root_output(self, pre, post, E, valid, remat, return_blocks)
+
     def root_from_evidence(self,H,E,m,remat=False,*,return_blocks=False):
         cfg = self.config
+        if getattr(cfg, "occupancy", False):
+            from .joint_rca import from_evidence
+            result = from_evidence(self, H, E, m, remat, return_blocks)
+            out = (result["root_logits"], result["root_valid"])
+            return (*out, result["root_blocks"]) if return_blocks else out
         e_ok = m.any(1)
         e0 = self.acer_enorm(E)
         # Shared once per sample, across all receiver channels and query tiles.
@@ -575,19 +613,29 @@ class SRSAACER(SRSA):
             per_channel.append(torch.cat(per_time,-1))
         return torch.cat(per_channel,1)
 
-    def root_head(self, encoded, valid, observed_pad=None):
+    def root_head(self, encoded, valid, observed_pad=None, *, pre_atf=None):
         # Standalone use; the joint path below computes E only once for both tasks.
         if self.config.is_trace:
             if observed_pad is None:
                 raise ValueError("TRACE root_head requires the real padded point mask")
             evidence = self.evidence(encoded, observed_pad, False)
+            if getattr(self.config, "occupancy", False):
+                if pre_atf is None:
+                    raise ValueError("Joint root_head also requires pre_atf features")
+                result = self.joint_root(pre_atf, encoded, evidence, valid)
+                return result["root_logits"], result["root_valid"]
             return self.root_from_evidence(encoded, evidence, valid)
         return self.root_from_evidence(encoded,self.evidence(encoded,valid,False),valid)
 
     def forward(self, values, observed, time, channel_valid, row_valid=None, reconstruction_mask=None, *,
-                reconstruction_only=False, tasks="both"):
+                reconstruction_only=False, tasks="both", view=None, return_blocks=False):
         if hasattr(self, "atf"):
             from .multiresolution import forward
+            if getattr(self.config, "occupancy", False):
+                return forward(self, values, observed, time, channel_valid, row_valid,
+                               reconstruction_mask, reconstruction_only, tasks, view, return_blocks)
+            if view is not None or return_blocks:
+                raise ValueError("view and return_blocks are exclusive to the joint architecture")
             return forward(self,values,observed,time,channel_valid,row_valid,
                            reconstruction_mask,reconstruction_only,tasks)
         if tasks not in ("both","tsad","rca"):

@@ -1,4 +1,15 @@
-# MR-TRACE(ZS)
+# MR-TRACE · Occupancy and root evidence
+
+This research branch implements the joint configuration with a 256-dimensional temporal stream and a 256-dimensional relation stream. It trains **33,166,477 parameters from scratch**. The archived 19k release documented below belongs to the previous architecture. This branch has no published benchmark score.
+
+- [Training, acceptance and recovery](launch_joint/README.md)
+- [Offline replay, parent simulation and data integrity](shifted_attention/joint_data/README.md)
+- [Raw views](shifted_attention/raw_views.py), [fixed-mass routing](shifted_attention/gw_srsa.py), [occupancy projection](shifted_attention/occupancy.py), [three-round evidence reader](shifted_attention/joint_rca.py)
+- [Detection](shifted_attention/evaluation/occupancy.py) and [localization](shifted_attention/evaluation/joint_event.py) operate on physical observations. Use `JointConfig()` and the joint launcher. The previous `launch_trace` and `train` entry points remain available for historical comparisons.
+
+---
+
+## Archived release · MR-TRACE(ZS)
 
 [Model card](https://huggingface.co/ayumurephael/MR-TRACE-19k) · [19k checkpoint](https://github.com/ayumurephael/Multi-resolution-TRACE/releases/tag/mr-trace-19k) · [TSB-AD submission](https://github.com/thedatumorg/TSB-AD/pull/108) · [评测与复现](BENCHMARKS.md)
 

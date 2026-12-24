@@ -32,13 +32,16 @@ def _id_hash(idx):
     return hashlib.sha256(np.asarray(idx, dtype="<i8").tobytes()).hexdigest()
 
 
-def _inputs(path):
+def _inputs(path, *, raw=False):
     # No filename metadata, label or reference interval is ever passed to the model.
-    observations = pd.read_csv(path, usecols=lambda c: c != "Label").dropna()
-    x = observations.to_numpy(dtype=np.float32)
-    if x.ndim != 2 or min(x.shape) == 0 or not np.isfinite(x).all():
+    frame = pd.read_csv(path, usecols=lambda c: c != "Label")
+    retained = frame.dropna()
+    # Occupancy uses the physical grid. Mask NaNs *before* binning and select
+    # the protocol's complete rows only after the entire inference pass.
+    x = frame.to_numpy(dtype=np.float64) if raw else retained.to_numpy(dtype=np.float32)
+    if x.ndim != 2 or not len(retained) or not x.shape[1] or np.isinf(x).any():
         raise ValueError(f"Invalid observations in {path}")
-    return x, observations.index.to_numpy(dtype=np.int64)
+    return x, retained.index.to_numpy(dtype=np.int64)
 
 
 def _save_arrays(path, **arrays):
@@ -61,7 +64,7 @@ def _verify(scores, counts, rows):
 
 
 def _predict_one(predictor, identity, path, split, output):
-    x, rows = _inputs(path)
+    x, rows = _inputs(path, raw=identity.get("protocol_version") == "mrtrace-occupancy-v1")
     descriptor = dict(identity, split=split, file=path.name, source_sha256=digest(path),
                       retained_sha256=_id_hash(rows))
     result = output/split/(path.stem + ".npz")
@@ -76,6 +79,8 @@ def _predict_one(predictor, identity, path, split, output):
         torch.cuda.reset_peak_memory_stats(device)
     start = time.perf_counter()
     scores, counts = predictor.outer_scores(x, identity["grid"])
+    if identity.get("protocol_version") == "mrtrace-occupancy-v1":
+        scores, counts = scores[rows], counts[rows]
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     seconds = time.perf_counter() - start
@@ -106,7 +111,16 @@ def run_grid(args, predictor, grid):
                     width=WINDOW_SIZE, stride=STEP_SIZE, normalization="window-median-iqr-linear-clip30",
                     aggregation="mean-overlap-logits/center-interpolation/softplus/mean-grids",
                     input="all-retained-feature-rows-no-prefix", period="csv-precision-first-channel-rank1")
-    if isinstance(config, GainMultiResolutionConfig):
+    if getattr(config, "occupancy", False):
+        if grid != "six":
+            raise ValueError("Occupancy projection requires the six external grids")
+        identity.update(protocol_version="mrtrace-occupancy-v1",
+                        model_name=config.architecture_id,
+                        normalization="fp64-physical-window-median-max-iqr-rms-clip30",
+                        aggregation=f"{config.readout}/five-paired-probabilities",
+                        input="original-fp64-grid-mask-missing-retain-complete-scores",
+                        grid_origin=0, tile_length=512, left_context=768)
+    elif isinstance(config, GainMultiResolutionConfig):
         if grid != "six":
             raise ValueError("MR-TRACE(ZS) requires six external grids")
         identity.update(protocol_version="mr-trace-zs-v1", model_name="MR-TRACE(ZS)",

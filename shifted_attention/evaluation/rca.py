@@ -150,11 +150,38 @@ def score_record(model,base,rec,threshold):
         raise ValueError("Duplicate event IDs")
     if any(not 0<=e["start"]<e["stop"]<=len(t) for e in events):
         raise ValueError("Event bounds outside retained rows")
+    joint = getattr(getattr(getattr(model, "model", None), "config", None), "occupancy", False)
+    reference_options = {}
+    rejected = None
+    if joint and ref is not None:
+        # An old archive need not identify the provenance of its reference.
+        # Never infer disjointness from a file name, a digest or a dataset ID.
+        if "reference_start" in rec or "reference_stop" in rec:
+            bounds = rec["reference_start"], rec["reference_stop"]
+        elif rec.get("reference_independent") is True:
+            bounds = -len(ref), 0
+        else:
+            bounds = None
+            rejected = "unverified reference, using available prefix"
+        if bounds is not None:
+            reference_options = dict(reference=ref, reference_start=bounds[0], reference_stop=bounds[1],
+                                     reference_source=rec.get("reference_source", "audited-ledger"),
+                                     channel_order=names, reference_order=rec.get("reference_columns", names))
     cache = {}
-    def infer(span):
-        if span not in cache:
-            cache[span] = model.root(x,t,*span,ref=ref)
-        return cache[span]
+    def infer(span, allow_reference):
+        key = span, allow_reference
+        if key not in cache:
+            if joint:
+                from .joint_event import localize
+                score, ok, info = localize(model.model, x, *span, time=t, return_info=True,
+                                           allow_reference=allow_reference,
+                                           **(reference_options if allow_reference else {}))
+                if allow_reference and rejected:
+                    info["reference_rejected"] = rejected
+                cache[key] = score.cpu().numpy(), ok.cpu().numpy(), len(info["windows"]), info
+            else:
+                cache[key] = (*model.root(x,t,*span,ref=ref), None)
+        return cache[key]
     def make_row(e,span,mode):
         row = dict(dataset=rec["dataset"],release=rec["release"],truth_unit=rec["truth_unit"],
                    recording=rec["id"],group=rec["group"],event=e["id"],mode=mode,status=e["status"],
@@ -168,7 +195,9 @@ def score_record(model,base,rec,threshold):
             scores = np.zeros(len(candidates))
             means = scores.copy()
         else:
-            prob, evidence, windows = infer(span)
+            prob, evidence, windows, info = infer(span, mode != "given-event-no-reference")
+            if info is not None:
+                row["input_audit"] = info
             scores = np.array([prob[j].max() for j in ix])
             means = np.array([prob[j].mean() for j in ix])
             row.update(scored_span=list(span),windows=windows,scores=scores.tolist(),
@@ -182,13 +211,22 @@ def score_record(model,base,rec,threshold):
             return row
         met = ranking(candidates,scores,e["targets"],rec["release"],rec["id"])
         row["metrics"] = met if span is not None else {k:0. for k in met}
+        if joint and span is not None:
+            from .joint_event import random_tie_metrics
+            row["random_tie_reference"] = random_tie_metrics(scores, np.isin(candidates, e["targets"]))
         if "entity_members" in rec and span is not None:
             row["mean_entity_metrics"] = ranking(candidates,means,e["targets"],rec["release"],rec["id"])
         return row
     rows = [make_row(e,(e["start"],e["stop"]),"given-event") for e in events]
+    if joint:
+        rows.extend(make_row(e,(e["start"],e["stop"]),"given-event-no-reference") for e in events)
     alarms = None
     if threshold is not None and rec.get("alarm_evaluable",True):
-        score, evidence = model.anomaly(x,t,ref=ref)
+        if joint:
+            from .occupancy import detect
+            score, evidence = (z.cpu().numpy() for z in detect(model.model, x, time=t))
+        else:
+            score, evidence = model.anomaly(x,t,ref=ref)
         preds = segments((score>=threshold)&(evidence>0))
         matching = match_events(events,preds)
         rows.extend(make_row(e,preds[matching[i]] if i in matching else None,"detected-event")

@@ -18,6 +18,8 @@ def _drop_localizer(model):
         raise ValueError("A TSAD-only export requires TRACE without its reconstruction head")
     fields = ("evidence_compress", "root_score", "gru_cell", "gru_norm", "acer_qnorm", "acer_enorm",
               "acer_ffnorm", "acer_q", "acer_k", "acer_v", "acer_gate", "acer_out", "acer_lag", "acer_ff")
+    if getattr(model.config, "occupancy", False):
+        fields += tuple(k for k in ("acer_competition", "acer_receiver_ab") if hasattr(model, k))
     for name in fields:
         delattr(model, name)
     if any(name.startswith(("acer_", "gru_", "root_", "evidence_")) for name in model.state_dict()):
@@ -101,7 +103,8 @@ class Predictor:
                 raise ValueError("A fine-only GW-SRSA diagnostic release must declare its export format")
             if "contract" in ckpt:
                 saved = ckpt["contract"]
-                if ("model_config" not in saved or saved.get("loss_version") != cfg.loss_version
+                expected_loss = getattr(cfg, "joint_loss_version", cfg.loss_version)
+                if ("model_config" not in saved or saved.get("loss_version") != expected_loss
                         or saved.get("decoder_version", cfg.decoder_version) != cfg.decoder_version):
                     raise ValueError("GW-SRSA checkpoint has an incompatible training contract")
         contract = ckpt.get("contract", {}).get("model_config")
@@ -130,6 +133,12 @@ class Predictor:
 
     def outer_scores(self, observations, grid="six"):
         """Full-file context expansion. No labels, file name, reference prefix or timestamps."""
+        if getattr(self.model.config, "occupancy", False):
+            from .occupancy import detect
+            if grid != "six":
+                raise ValueError("The joint readout requires the six external grids")
+            score,valid = detect(self.model, observations)
+            return score.cpu().numpy(), valid.long().cpu().numpy()
         from .softplus import SixScaleSoftplus
         return SixScaleSoftplus(self.model, grid=grid).score_with_coverage(observations)
 
@@ -137,6 +146,8 @@ class Predictor:
     def window(self, series, time, stats, *, tasks="both"):
         if self.tsad_only and tasks != "tsad":
             raise ValueError("TSAD-only release does not contain a localizer")
+        if getattr(getattr(getattr(self, "model", None), "config", None), "occupancy", False):
+            raise ValueError("Raw grids required. Use evaluation.occupancy.Predictor instead.")
         center, scale = stats
         valid = np.isfinite(series)
         values = np.where(valid, np.clip((series - center) / scale, -30, 30), 0)

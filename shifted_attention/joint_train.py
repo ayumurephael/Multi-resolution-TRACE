@@ -62,13 +62,14 @@ def invariant_state(net,opt):
         x.clone() for group in opt.state.values() for x in group.values() if isinstance(x,torch.Tensor)]
 
 
-def preflight(args,device,sha):
+def preflight(args,device,sha,budgets=None):
     folder=args.output
     ds=JointData(args.release,args.cache,pilot=True)
     eq=read(folder/"equivalence.json")
     if eq["sha"]!=sha or eq["gradient_relative_l2"]>=5e-5 or eq["parameter_count"]!=33_166_477:
         raise ValueError("Missing distributed equivalence")
-    budgets=gather(schedule_budget(torch.cuda.mem_get_info(device)[0]/GIB))
+    if budgets is None:
+        budgets=gather(schedule_budget(torch.cuda.mem_get_info(device)[0]/GIB))
     times=[]
     minima=[math.inf]*WORLD
     def observe():
@@ -94,7 +95,7 @@ def preflight(args,device,sha):
     if hours(avg,0,0)>48 and not finish_steps():
         if not device.index:
             write(folder/"not_admitted.json",dict(reason="step_time",mean=avg,hours_min=hours(avg,0,0)))
-        return
+        return False
     # The stress update contains 24 complete old windows and three 65536 x 128 parents.
     # Use a genuine crop, never a fabricated all-known shortcut.
     pack=read_step(ds,1,device.index,budgets,stress=True)
@@ -106,6 +107,7 @@ def preflight(args,device,sha):
     if not device.index:
         write(folder/"timing.json",dict(sha=sha,times=times,peaks=observe_rows,budgets=budgets,
                                         data=ds.hashes,parity=digest(folder/"equivalence.json")))
+    return True
 
 
 def complete_gate(args,device,sha,ds,val):
@@ -130,6 +132,8 @@ def complete_gate(args,device,sha,ds,val):
     if len(after)!=len(before) or not all(torch.equal(a,b) for a,b in zip(before,after)):
         raise ValueError("State round trip failed")
     del before,after
+    opt.zero_grad(set_to_none=True)
+    del opt
     report=validate(net,val,device,f/"selection-probe",budgets=budgets)
     peaks=gather(memory(device))
     for peak,old in zip(peaks,timing["peaks"]):
@@ -154,7 +158,10 @@ def formal(args,device,sha,ds,val):
     if (not receipt["passed"] or receipt["timing_sha"]!=digest(folder/"timing.json") or
             contract!=receipt["contract"] or not check["passed"] or timing["sha"]!=sha):
         raise RuntimeError("Formal run lacks a valid admission for this data and commit")
-    if min(gather(torch.cuda.mem_get_info(device)[0]/GIB-receipt["cards"][device.index]["reserved_gib"]))<8:
+    # A resident group can reuse its own inactive allocator blocks. Account for
+    # allocated blocks exactly once even when qualification and training share a PID.
+    capacity=torch.cuda.mem_get_info(device)[0]+torch.cuda.memory_reserved(device)
+    if min(gather(capacity/GIB-receipt["cards"][device.index]["reserved_gib"]))<8:
         raise RuntimeError("GPU headroom has decreased since admission")
     out=folder/"production"
     out.mkdir(parents=True,exist_ok=True)
@@ -176,6 +183,14 @@ def formal(args,device,sha,ds,val):
     tic=sync(device)
     start_wall=read(out/"run.json")["started"]
     limit=math.inf if finish_steps() else 47.9*3600
+    if math.isfinite(limit) and os.name=="posix":
+        # Kernel deadline also covers a blocked Python thread or NCCL wait.
+        import signal
+        remaining=start_wall+48*3600-30-time.time()
+        if remaining<=0:
+            raise RuntimeError("Formal training deadline already elapsed")
+        signal.signal(signal.SIGALRM,signal.SIG_DFL)
+        signal.setitimer(signal.ITIMER_REAL,remaining)
     last_save=done
     history=deque(maxlen=200)
     for j,pack in stream(ds,range(done+1,STEPS+1),device,budgets):
@@ -229,9 +244,41 @@ def formal(args,device,sha,ds,val):
         write(out/"complete.json",dict(step=STEPS,best=best,sha=sha,hours=(time.time()-start_wall)/3600))
 
 
+def fast48(args,dev,sha):
+    """One group, fresh model/optimizer per stage, all admission gates intact."""
+    from .joint_checks import parity
+    if finish_steps() or os.getenv("MRTRACE_FAST48")!="1" or args.resume:
+        raise ValueError("fast48 requires the strict launcher and a new attempt")
+    free=gather(torch.cuda.mem_get_info(dev)[0]/GIB)
+    budgets=[schedule_budget(x) for x in free]
+    if sum(b>=6 for b in budgets)<3 or sum(b<=1 for b in budgets)>1:
+        raise RuntimeError("Capacity changed during startup")
+    begin=sync(dev)
+    report=parity(dev)
+    report.update(sha=sha,seconds=sync(dev)-begin,cards=gather(memory(dev)),budgets=budgets)
+    if not dev.index:
+        write(args.output/"equivalence.json",report)
+        log(args.output,"equivalence",**report)
+    gc.collect()
+    sync(dev)
+    if not preflight(args,dev,sha,budgets):
+        return
+    gc.collect()
+    sync(dev)
+    ds=JointData(args.release,args.cache)
+    val=JointData(args.release,args.cache,split="validation")
+    if ds.count!=720000 or len(val.order)!=168000:
+        raise ValueError("Unexpected training or selection population")
+    complete_gate(args,dev,sha,ds,val)
+    gc.collect()
+    sync(dev)
+    if read(args.output/"admission.json")["passed"]:
+        formal(args,dev,sha,ds,val)
+
+
 def main():
     p=argparse.ArgumentParser()
-    p.add_argument("phase",choices=["pilot","qualify","train"])
+    p.add_argument("phase",choices=["pilot","qualify","train","fast48"])
     for key in ("release","cache","output"):
         p.add_argument("--"+key,type=Path,required=True)
     p.add_argument("--resume",type=Path)
@@ -240,7 +287,9 @@ def main():
     sha=git_commit()
     dev=start()
     try:
-        if args.phase=="pilot":
+        if args.phase=="fast48":
+            fast48(args,dev,sha)
+        elif args.phase=="pilot":
             preflight(args,dev,sha)
         else:
             ds=JointData(args.release,args.cache)

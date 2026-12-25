@@ -15,7 +15,7 @@ import torch.distributed as dist
 from torch.nn import functional as F
 
 from .data import atomic_json
-from .evaluation.occupancy import validation_parent
+from .evaluation.occupancy import _plan, validation_parent
 from .joint_data.storage import atomic
 from .raw_views import RATES, WINDOW, check
 from .validation import average_precision
@@ -27,6 +27,43 @@ def _limits(budget):
         return None
     grid = 32768 if budget <= 1 else 131072
     return grid, grid * max(RATES)
+
+
+def _root_batch(t, n, budget):
+    cap = _limits(budget)
+    upper = (t+63)//64*64
+    return max(1,min(32,(131072 if cap is None else cap[0])//(n*upper)))
+
+
+def _parent_batch(t, n, budget):
+    cap = _limits(budget)
+    return max(1,min(8,(8388608 if cap is None else cap[1])//(t*n)))
+
+
+def _batch_cost(stage, t, n, budget, remaining):
+    """Count launches and data for one same-shape validation batch.
+
+    One call is charged one full native grid (WINDOW by 128) for fixed overhead.
+    This is a scheduling prior, independent of predictions or validation labels.
+    """
+    launch = WINDOW*128
+    if stage == "root":
+        k = min(remaining, _root_batch(t,n,budget))
+        return k, launch + k*t*n
+    k = min(remaining, _parent_batch(t,n,budget))
+    fixed = _parent_window_batch(t,n,budget)
+    calls, cells = 0, k*t*n
+    for d in RATES:
+        # Mirror detect_batch.read and _read: each same-length window group
+        # flattens distinct physical slices across the current k records.
+        grid = min(WINDOW,(t+d-1)//d)
+        size = fixed or max(1,min(32,131072//(grid*n),4194304//(grid*n*d)))
+        for group in _plan(t,d)[0]:
+            jobs = len(group)*k
+            calls += (jobs+size-1)//size
+            _,left,right = group[0]
+            cells += jobs*n*((right-left+d-1)//d)
+    return k, launch*calls + cells
 
 
 def _part(order, width, length, rank, world, budgets=None, *, stage="root"):
@@ -43,22 +80,38 @@ def _part(order, width, length, rank, world, budgets=None, *, stage="root"):
         return ordered[rank::world]
     t = np.asarray(length[ordered], dtype=np.int64)
     n = np.asarray(width[ordered], dtype=np.int64)
-    cells = t*n
-    grid = cells if stage == "root" else np.minimum(t, WINDOW)*n
-    # Parent cost scales with the number of tiles even if a single window is small.
-    # Assign restricted shapes before flexible ones, keeping I/O shape-local on each rank.
-    allowed = np.stack([np.ones(len(ordered),dtype=bool) if cap is None else
-                        (grid <= cap[0]) & (cells <= cap[1]) for cap in limits],axis=1)
-    eligible = allowed.sum(axis=1)
-    if not eligible.all():
-        raise ValueError(f"No rank can fit one or more {stage} validation records")
+    # Constrained shapes go first. Assign whole same-shape batches so that a
+    # narrow rank's smaller packing capacity counts toward its projected load.
+    edges = np.flatnonzero((t[1:] != t[:-1]) | (n[1:] != n[:-1]))+1
+    groups = []
+    for start,end in zip([0,*edges],[*edges,len(ordered)]):
+        if start == end:
+            continue
+        T,N = int(t[start]),int(n[start])
+        grid = (T if stage == "root" else min(T,WINDOW))*N
+        ranks = [r for r,cap in enumerate(limits)
+                 if cap is None or (grid <= cap[0] and T*N <= cap[1])]
+        if not ranks:
+            raise ValueError(f"No rank can fit one or more {stage} validation records")
+        groups.append((len(ranks),-T*N,int(start),int(end),ranks))
     load = [0] * world
     owner = np.empty(len(ordered),dtype=np.int8)
-    cost = t*np.maximum(n,4)
-    for i in np.lexsort((-cost,eligible)):
-        r = min(np.flatnonzero(allowed[i]), key=load.__getitem__)
-        owner[i] = r
-        load[r] += int(cost[i])
+    for _,_,i,end,ranks in sorted(groups):
+        T,N = int(t[i]),int(n[i])
+        if stage == "root" and N == 1:
+            # These rows are counted for coverage but never run through the model.
+            owner[i:end] = np.resize(ranks,end-i)
+            continue
+        costs = {r:_batch_cost(stage,T,N,budgets[r],end-i) for r in ranks}
+        while i < end:
+            for r in ranks:
+                if costs[r][0] > end-i:
+                    costs[r] = _batch_cost(stage,T,N,budgets[r],end-i)
+            r = min(ranks,key=lambda j:load[j]+costs[j][1])
+            count,work = costs[r]
+            owner[i:i+count] = r
+            load[r] += work
+            i += count
     return ordered[owner == rank]
 
 
@@ -104,7 +157,7 @@ def _root_inputs(ds, ids, skipped, budget=6):
         upper = (t+63)//64*64
         key = n, upper
         pending[key].append((int(idx),sample,known,y))
-        if len(pending[key]) >= max(1,min(32,batch_cells//(n*upper))):
+        if len(pending[key]) >= _root_batch(t,n,budget):
             yield _pack(pending.pop(key))
     for batch in pending.values():
         yield _pack(batch)
@@ -152,7 +205,6 @@ def _prefetch(iterator):
 def _parent_inputs(ds, ids, budget=6):
     pending = defaultdict(list)
     cap = _limits(budget)
-    batch_cells = 8388608 if cap is None else cap[1]
     for idx in ids:
         t, n = int(ds.parents["T"][idx]), int(ds.parents["N"][idx])
         if cap is not None and (t*n > cap[1] or min(t,WINDOW)*n > cap[0]):
@@ -168,7 +220,7 @@ def _parent_inputs(ds, ids, budget=6):
             raise ValueError(f"Non-native parent clock {idx}")
         key = t,n
         pending[key].append((x,y,known))
-        if len(pending[key]) >= max(1,min(8,batch_cells//(t*n))):
+        if len(pending[key]) >= _parent_batch(t,n,budget):
             yield pending.pop(key)
     yield from pending.values()
 

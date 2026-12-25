@@ -17,7 +17,8 @@ def candidate(ds,step,budgets):
     shapes=[(int(ds.table["t"][i]),int(ds.table["n"][i])) for i in indices]
     pairs=[tuple(map(int,j)) for j in ds.pairs[step-1]]
     short=ds.short(step)["values"].shape
-    lanes=placement(shapes,pairs,short,budgets)
+    from .joint_balance import balanced
+    lanes=(balanced if os.getenv("MRTRACE_FAST48")=="1" else placement)(shapes,pairs,short,budgets)
     def size(job):
         if job.kind=="pair":
             _,t,n,_,d=pairs[job.slot]

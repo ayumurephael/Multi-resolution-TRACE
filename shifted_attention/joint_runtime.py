@@ -98,6 +98,8 @@ def train_contract(sha,ds,val,budgets):
                 decoder_version=cfg.decoder_version,seed=17,steps=STEPS,world=WORLD,
                 batch=24,pairs=3,crops=1,select=list(SELECT),data=ds.hashes,validation=val.hashes,
                 budgets=budgets,execution=PROFILE,torch=str(torch.__version__),
+                layout="balanced-pack4" if os.getenv("MRTRACE_FAST48")=="1" else "legacy",
+                visible_devices=os.getenv("CUDA_VISIBLE_DEVICES",""),
                 cuda=torch.version.cuda,tf32=False,amp="bf16",init="scratch",
                 routing=os.environ.get("MRTRACE_ROUTE_REFERENCE","0"),
                 duration_policy="finish_30000" if finish_steps() else "limit_48h")

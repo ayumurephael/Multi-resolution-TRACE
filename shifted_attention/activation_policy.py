@@ -12,7 +12,7 @@ def activation_policy(config, batch, channels, patches, extra_gib=0):
     """Select a measured shape bin; budget denotes spare memory beyond normal full remat."""
     direct = Rematerialize(False, False, False)
     normal = Rematerialize(config.checkpoint_blocks, config.checkpoint_blocks, config.checkpoint_decoder)
-    pair = 2 <= batch <= 4 and getattr(config, "occupancy", False) and patches <= 256
+    pair = 2 <= batch <= 8 and getattr(config, "occupancy", False) and patches <= 256
     if not extra_gib or (batch != 1 and not pair):
         return normal
     if config.system != 'F' or config.stream_width != 256 or config.blocks != 8 or config.patch_width != 8:

@@ -3,6 +3,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
 import math
+import os
 
 import numpy as np
 import torch
@@ -10,7 +11,7 @@ import torch.distributed as dist
 from torch import nn
 
 from .gw_placement import place
-from .joint_pack import pack_small
+from .joint_pack import pack_small, pack_fast
 from .occupancy import training_pair
 from .raw_views import reconstruction_count
 from .train import learning_rate, masks, masked_bce_sum, reconstruction_coordinates, task_weights
@@ -145,7 +146,12 @@ def read_step(ds,step,rank,budgets,*,stress=False):
     shapes = [(int(ds.table["t"][i]),int(ds.table["n"][i])) for i in indices]
     crop = ds.crops[step-1]
     short_shape = (int(crop["end"]-crop["begin"]),int(ds.table["n"][crop["old_index"]]))
-    groups = placement(shapes,pairs,short_shape,budgets)
+    fast = os.getenv("MRTRACE_FAST48")=="1"
+    if fast:
+        from .joint_balance import balanced
+        groups = balanced(shapes,pairs,short_shape,budgets)
+    else:
+        groups = placement(shapes,pairs,short_shape,budgets)
     work = []
     local = torch.zeros(3,dtype=torch.int64)
     for j in groups[rank]:
@@ -166,7 +172,8 @@ def read_step(ds,step,rank,budgets,*,stress=False):
             b,c = prepare_primary(ds[i],j.kind,uid,17)
             local += c
         work.append((j.kind,b))
-    return pack_small(work,budgets[rank]),local,[[[j.kind,j.slot] for j in lane] for lane in groups]
+    pack = pack_fast if fast else pack_small
+    return pack(work,budgets[rank]),local,[[[j.kind,j.slot] for j in lane] for lane in groups]
 
 
 def root_numerator(out,b,cfg):

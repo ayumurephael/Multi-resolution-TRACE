@@ -271,7 +271,7 @@ def _can_share_encoder(net,valid):
     b,n,p = valid.shape
     rows = p * net.config.patch_width
     if not (net.training and getattr(net,"pack_encoders",True)
-            and b <= 2 and rows <= 2048 and 2*b*n*rows <= 131072):
+            and b <= 4 and rows <= 2048 and 2*b*n*rows <= 131072):
         return False
     # Do not trade a saved forward launch for an extra backward recomputation.
     previous = activation_policy(net.config,b,n,p,net.activation_extra_gib)

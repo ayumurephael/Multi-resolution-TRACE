@@ -1,13 +1,14 @@
 """A deterministic, full-width one-vs-six update equivalence test, separate from training data."""
 from pathlib import Path
 import tempfile
+import os
 import torch
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 from .config import JointConfig
 from .joint_step import prepare_primary, batch_of, Objective, update
-from .joint_pack import pack_small
+from .joint_pack import pack_small, pack_fast
 from .model import SRSAACER
 from .train import execution_config
 
@@ -85,8 +86,9 @@ def parity(device):
         if not rel < 5e-5:
             raise AssertionError(report)
     local,counts,_ = bundle(rank)
-    packed = pack_small(local,2)
-    assert len(packed) == len(local)-2
+    fast = os.getenv("MRTRACE_FAST48")=="1"
+    packed = (pack_fast if fast else pack_small)(local,2)
+    assert len(packed) == len(local)-(3 if fast else 2)
     actual=update(mx,optimizer(net),1,(packed,counts,None),device,6,inspect=check,amp=False)
     if rank==0:
         assert actual["counts"]==expected["counts"]

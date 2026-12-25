@@ -24,6 +24,15 @@ mkdir -p "$OUT"
 exec 9>"$ROOT/job.lock"
 flock -n 9 || { echo "An existing job holds the launch lock"; exit 32; }
 mode="${1:-auto}"
+if [[ "$mode" == train && "${MRTRACE_FAST48:-0}" == 1 ]]; then
+    export MRTRACE_FINISH_STEPS=0
+    export CUDA_VISIBLE_DEVICES="${MRTRACE_RESTORE_ORDER:?restore the admitted GPU order}"
+    python3 -c 'import os; assert sorted(os.environ["CUDA_VISIBLE_DEVICES"].split(","))==list("012345")'
+fi
+if [[ "$mode" == fast48 ]]; then
+    export MRTRACE_FINISH_STEPS=0 MRTRACE_FAST48=1
+    exec python3 -m launch_joint.auto48
+fi
 base=(torchrun --standalone --nnodes=1 --nproc_per_node=6 -m)
 inputs=(--release "$OLD" --cache "$CACHE" --output "$OUT")
 check() {
@@ -86,5 +95,5 @@ case "$mode" in
         wait_placement
         phase train
         ;;
-    *) echo "Expected auto, verify, probe, pilot, qualify, or train"; exit 2 ;;
+    *) echo "Expected fast48, auto, verify, probe, pilot, qualify, or train"; exit 2 ;;
 esac

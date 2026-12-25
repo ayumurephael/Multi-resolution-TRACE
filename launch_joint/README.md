@@ -28,12 +28,14 @@ Use Linux, Python 3.10, PyTorch 2.10.0+cu128, Triton 3.6.0 and NumPy 2.2.6 with 
 ```bash
 export VERIFIED_SHA="$(git rev-parse HEAD)"
 git status --porcelain
-bash launch_joint/node.sh auto
+bash launch_joint/finish_30000.sh auto
 ```
 
-The launcher uses a single exclusive lock and six visible H100 devices. It waits for the pilot marker, checks the CUDA/reference kernels and one-vs-six update, then waits for enough free memory before the real pilot. It logs every pilot placement and the slowest synchronized rank time. The 22 GiB dispatch threshold accounts for the split maximum shape, runtime overhead and margin. The allocator is capped separately per GPU. Admission always requires at least 8 GiB remaining on **every** GPU at peak.
+The launcher uses one exclusive lock and six visible H100 devices. It waits for the pilot marker, checks the CUDA/reference kernels and compares a packed six-rank update to an unpacked single-rank reference. It logs the placement of every pilot update and the slowest synchronized rank time. The initial allocation requires six cards with at least 13.5 GiB free, including five with 16 GiB and three with 22 GiB. After NCCL initialization, ranks with at least 20.5 GiB can receive full 8192 × 128 windows. Ranks with 14.5–20.5 GiB can receive up to 131072 main grid cells and any paired example. Other ranks require at least 12 GiB, take main windows up to 32768 cells, and process paired examples only if each view fits 32768 cells. The crop fits every rank. Each rank receives real work even in the maximum stress update. The allocator has a separate cap per rank. Admission requires at least 8 GiB remaining on every GPU at peak.
 
-After eight warm-ups, each section starts from the same random initialization with a fresh AdamW and the learning rates of steps 1–32, 14985–15016 or 29969–30000. The stress update uses 24 complete 8192×128 windows, three 65536×128 parents and a short crop. No pilot weight enters production. The first stage stops early if the mean step time alone already precludes completion. Both full train and validation seals are mandatory for the second stage. It measures a complete validation pass, checkpoint write and exact optimizer/model round trip. Admission uses
+The original 24-window order and mask draws are fixed before execution. Two compatible small joint windows on a rank can share a batch. Right padding is invisible to attention and excluded from all three main loss denominators. BF16 reduction order can change. Validation distributes whole examples by shape and reduces globally over the same development IDs. The pilot records the budget of each rank. Qualification and training wait for corresponding capacity at those same ranks.
+
+After eight warm-ups, each section starts from the same random initialization with a fresh AdamW and the learning rates of steps 1–32, 14985–15016 or 29969–30000. The stress update uses 24 complete 8192×128 windows, three 65536×128 parents and a short crop. No pilot weight enters production. Both full train and validation seals are mandatory for the second stage. It measures a complete validation pass, checkpoint write and exact optimizer/model round trip. The forecast uses
 
 ```text
 hours = 1.10 * 30000 * mean_step_seconds / 3600
@@ -41,7 +43,7 @@ hours = 1.10 * 30000 * mean_step_seconds / 3600
       + 4 * parent_validation_seconds / 3600
 ```
 
-A forecast above 48 hours, inadequate headroom, nonfinite gradients, missing data, an altered SHA or an incompatible checkpoint prevents production. The training time limit excludes independent cache compilation and admission tests. Runtime contention can still invalidate the forecast. There is a separate 48-hour wall limit. The runner saves a resumable state before the deadline when possible. The last completed atomic snapshot remains usable if the outer time limit fires during a long operation.
+The full-schedule launcher sets `MRTRACE_FINISH_STEPS=1` and records `duration_policy=finish_30000`. A forecast above 48 hours sets `over_48h` and the run continues to 30,000 updates. Inadequate headroom, nonfinite gradients, missing data, an altered SHA or an incompatible checkpoint still prevent production. The lower-level `node.sh` defaults to a separate time-limited policy that rejects forecasts above 48 hours and uses a wall timeout. Keep the same policy when resuming.
 
 `probe` is an isolated diagnostic on complete selected updates. It cannot issue admission. `verify`, `pilot`, `qualify` and `train` can be called individually from the same checkout with the same paths. The training process requires the exact corresponding admission. The base optimizer is fused AdamW with betas (0.9,0.95), epsilon 1e-8, matrix decay 0.05, gradient clipping at 1 and 3,000 linear warm-up steps to 3e-4 followed by cosine decay to 3e-5. BF16 autocast keeps critical routing and recurrent reductions in FP32 and the occupancy root solver in FP64. TF32 is disabled.
 
@@ -49,4 +51,4 @@ A forecast above 48 hours, inadequate headroom, nonfinite gradients, missing dat
 
 `OUT` defaults to `$ROOT/runs/$VERIFIED_SHA`. Review `equivalence.json`, `progress.jsonl`, `timing.json` and `admission.json`. A refusal due to step time yields `not_admitted.json`. The production directory contains `run.json`, the placement ledger, `progress.jsonl`, numbered checkpoints every 1,000 updates and `last.pt`. At steps 8000, 16000, 24000 and 30000, the runner averages per-window root AP on rankable validation examples and pooled known-point AP on whole validation parents with equal weights. Only strict improvement replaces `best.pt`. The final state is `complete.json`.
 
-For an interrupted run within the admitted time budget, set the same environment and use `bash launch_joint/node.sh train --resume "$OUT/production/last.pt"`. The run binds manifests, optimizer, CUDA and CPU RNGs, every rank's schedule position, execution profile, and commit. Never substitute an unsigned third-party checkpoint, a diagnostic probe, or an earlier model. Do not use the development selection data to choose per-file test-time rules.
+To resume the full run, set the same environment and use `bash launch_joint/finish_30000.sh train --resume "$OUT/production/last.pt"`. The run binds manifests, optimizer, CUDA and CPU RNGs, every rank's schedule position, execution profile, and commit. Never substitute an unsigned third-party checkpoint, a diagnostic probe, or an earlier model. Do not use the development selection data to choose per-file test-time rules.

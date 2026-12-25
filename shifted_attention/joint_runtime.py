@@ -27,6 +27,13 @@ SELECT = (8000,16000,24000,30000)
 PILOT_START = (1,14985,29969)
 
 
+def finish_steps():
+    flag=os.getenv("MRTRACE_FINISH_STEPS","0")
+    if flag not in ("0","1"):
+        raise ValueError("MRTRACE_FINISH_STEPS must be 0 or 1")
+    return flag=="1"
+
+
 def seed_all():
     random.seed(17)
     np.random.seed(17)
@@ -92,7 +99,8 @@ def train_contract(sha,ds,val,budgets):
                 batch=24,pairs=3,crops=1,select=list(SELECT),data=ds.hashes,validation=val.hashes,
                 budgets=budgets,execution=PROFILE,torch=str(torch.__version__),
                 cuda=torch.version.cuda,tf32=False,amp="bf16",init="scratch",
-                routing=os.environ.get("MRTRACE_ROUTE_REFERENCE","0"))
+                routing=os.environ.get("MRTRACE_ROUTE_REFERENCE","0"),
+                duration_policy="finish_30000" if finish_steps() else "limit_48h")
 
 
 def new_model(device,budget):
@@ -147,11 +155,17 @@ def hours(seconds,base,extra):
 
 
 def schedule_budget(free):
-    # Extra activation memory is above the fully rematerialized layout.
-    return max((b for b in (2,6,12,20,44) if b<=free-14),default=int(free>=11))
+    # After NCCL startup. Dispatch limits bound tasks independently of rematerialization.
+    if free < 12.0:
+        raise RuntimeError("Not enough free memory for a narrow lane")
+    if free < 14.5:
+        return 1
+    if free < 20.5:
+        return 2
+    return max((b for b in (6,12,20,44) if b<=free-14),default=6)
 
 
-def certify(timings,peaks,select,save_seconds):
+def certify(timings,peaks,select,save_seconds,*,finish=False):
     x=np.asarray(timings,dtype=float)
     if x.shape!=(96,) or not np.isfinite(x).all() or not (x>0).all():
         raise ValueError("Require 96 timed original updates")
@@ -165,6 +179,7 @@ def certify(timings,peaks,select,save_seconds):
     base=(len(SELECT)*select["root_seconds"]+30*save_seconds)/3600
     extra=len(SELECT)*select["point_seconds"]/3600
     forecast=hours(float(x.mean()),base,extra)
-    passed=forecast<=48 and len(peaks)==6 and min(t["free_gib"] for t in peaks)>=8
-    return dict(passed=passed,mean=float(x.mean()),p95=float(np.quantile(x,.95)),cards=peaks,
+    passed=(forecast<=48 or finish) and math.isfinite(forecast) and len(peaks)==6 and min(t["free_gib"] for t in peaks)>=8
+    return dict(passed=passed,over_48h=forecast>48,finish_steps=finish,
+                mean=float(x.mean()),p95=float(np.quantile(x,.95)),cards=peaks,
                 base_hours=base,extra_hours=extra,hours=forecast,save_seconds=save_seconds,selection=select)

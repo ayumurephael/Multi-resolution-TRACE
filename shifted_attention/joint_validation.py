@@ -17,14 +17,49 @@ from torch.nn import functional as F
 from .data import atomic_json
 from .evaluation.occupancy import validation_parent
 from .joint_data.storage import atomic
-from .raw_views import check
+from .raw_views import RATES, WINDOW, check
 from .validation import average_precision
 
 
-def _part(order, width, length, rank, world):
-    """Stripe by width and length, with consecutive indices retained inside ties."""
+def _limits(budget):
+    """Peak grid cells and physical cells per call; None keeps original wide batching."""
+    if budget >= 6:
+        return None
+    grid = 32768 if budget <= 1 else 131072
+    return grid, grid * max(RATES)
+
+
+def _part(order, width, length, rank, world, budgets=None, *, stage="root"):
+    """Schedule the largest restricted jobs first, independent of labels and rank timing."""
     ordered = order[np.lexsort((length[order],width[order]))]
-    return ordered[rank::world]
+    if budgets is None:
+        return ordered[rank::world]
+    if (world != 6 or len(budgets) != world or
+            any(isinstance(b, (bool, np.bool_)) or not isinstance(b, (int, np.integer))
+                or b < 0 for b in budgets)):
+        raise ValueError("Expected six nonnegative integer validation budgets")
+    limits = [_limits(b) for b in budgets]
+    if not any(limits):
+        return ordered[rank::world]
+    t = np.asarray(length[ordered], dtype=np.int64)
+    n = np.asarray(width[ordered], dtype=np.int64)
+    cells = t*n
+    grid = cells if stage == "root" else np.minimum(t, WINDOW)*n
+    # Parent cost scales with the number of tiles even if a single window is small.
+    # Assign restricted shapes before flexible ones, keeping I/O shape-local on each rank.
+    allowed = np.stack([np.ones(len(ordered),dtype=bool) if cap is None else
+                        (grid <= cap[0]) & (cells <= cap[1]) for cap in limits],axis=1)
+    eligible = allowed.sum(axis=1)
+    if not eligible.all():
+        raise ValueError(f"No rank can fit one or more {stage} validation records")
+    load = [0] * world
+    owner = np.empty(len(ordered),dtype=np.int8)
+    cost = t*np.maximum(n,4)
+    for i in np.lexsort((-cost,eligible)):
+        r = min(np.flatnonzero(allowed[i]), key=load.__getitem__)
+        owner[i] = r
+        load[r] += int(cost[i])
+    return ordered[owner == rank]
 
 
 class _Progress:
@@ -44,9 +79,11 @@ class _Progress:
             self.last = now
 
 
-def _root_inputs(ds, ids, skipped):
+def _root_inputs(ds, ids, skipped, budget=6):
     """Do not run the model for sets whose AP is undefined. Labels never reach forward."""
     pending = defaultdict(list)
+    cap = _limits(budget)
+    batch_cells = 131072 if cap is None else cap[0]
     for idx in ids:
         row = ds.table[idx]
         n = int(row["n"])
@@ -60,12 +97,14 @@ def _root_inputs(ds, ids, skipped):
             skipped[0] += 1
             continue
         t = len(sample["values"])
+        if cap is not None and t*n > batch_cells:
+            raise ValueError("Root validation record exceeds rank budget")
         # Limit padding to one small bin and never mix widths. Pad rows,
         # timestamps and observations explicitly; raw storage stays fp64.
         upper = (t+63)//64*64
         key = n, upper
         pending[key].append((int(idx),sample,known,y))
-        if len(pending[key]) >= max(1,min(32,131072//(n*upper))):
+        if len(pending[key]) >= max(1,min(32,batch_cells//(n*upper))):
             yield _pack(pending.pop(key))
     for batch in pending.values():
         yield _pack(batch)
@@ -110,10 +149,14 @@ def _prefetch(iterator):
             yield batch
 
 
-def _parent_inputs(ds, ids):
+def _parent_inputs(ds, ids, budget=6):
     pending = defaultdict(list)
+    cap = _limits(budget)
+    batch_cells = 8388608 if cap is None else cap[1]
     for idx in ids:
         t, n = int(ds.parents["T"][idx]), int(ds.parents["N"][idx])
+        if cap is not None and (t*n > cap[1] or min(t,WINDOW)*n > cap[0]):
+            raise ValueError("Parent validation record exceeds rank budget")
         record = ds.parent(int(idx))
         x, y, known = (record[k] for k in ("values","Y","Y_known"))
         if (x.shape != (t,n) or x.dtype != torch.float64 or
@@ -125,9 +168,18 @@ def _parent_inputs(ds, ids):
             raise ValueError(f"Non-native parent clock {idx}")
         key = t,n
         pending[key].append((x,y,known))
-        if len(pending[key]) >= max(1,min(8,8388608//(t*n))):
+        if len(pending[key]) >= max(1,min(8,batch_cells//(t*n))):
             yield pending.pop(key)
     yield from pending.values()
+
+
+def _parent_window_batch(t, n, budget):
+    # detect_batch flattens distinct windows across parents. Capping only the
+    # outer parent batch would not limit the model calls on a single long record.
+    cap = _limits(budget)
+    if cap is None:
+        return None
+    return min(32, cap[0]//(min(t,WINDOW)*n), cap[1]//(min(t,WINDOW*max(RATES))*n))
 
 
 def _write(path, **fields):
@@ -136,14 +188,14 @@ def _write(path, **fields):
 
 
 @torch.inference_mode()
-def _root_part(net,ds,ids,device,path):
+def _root_part(net,ds,ids,device,path,budget=6):
     indices, aps = [], []
     skipped = [0]
     progress = _Progress(path,len(ids))
     unseen = torch.zeros((),dtype=torch.long,device=device)
     bf16 = device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8
     with torch.autocast(device.type,dtype=torch.bfloat16,enabled=bf16):
-        for labels,cpu in _prefetch(_root_inputs(ds,ids,skipped)):
+        for labels,cpu in _prefetch(_root_inputs(ds,ids,skipped,budget)):
             x,obs,clock,ch,rows,known,y = (v.to(device,non_blocking=True) for v in cpu)
             out = net(x,obs,clock,ch,rows,tasks="rca")
             # Historical protocol keeps known no-evidence coordinates with zero score.
@@ -162,11 +214,12 @@ def _root_part(net,ds,ids,device,path):
 
 
 @torch.inference_mode()
-def _point_part(net,ds,ids,device,path):
+def _point_part(net,ds,ids,device,path,budget=6):
     scores, labels, counts = [], [], []
     progress = _Progress(path,len(ids))
-    for records in _prefetch(_parent_inputs(ds,ids)):
-        values, targets = validation_parent(net,records)
+    for records in _prefetch(_parent_inputs(ds,ids,budget)):
+        t,n = records[0][0].shape
+        values, targets = validation_parent(net,records,window_batch=_parent_window_batch(t,n,budget))
         scores.append(values)
         labels.append(targets)
         counts.extend([int(k.sum()) for _,_,k in records])
@@ -210,7 +263,7 @@ def _merge(stage,paths,order):
                 parent_positive=int(second.sum()))
 
 
-def _run_stage(stage,net,ds,order,device,workdir,rank,world):
+def _run_stage(stage,net,ds,order,device,workdir,rank,world,budgets=None):
     if world > 1:
         dist.barrier()
     if device.type == "cuda":
@@ -220,11 +273,11 @@ def _run_stage(stage,net,ds,order,device,workdir,rank,world):
     error = None
     try:
         if stage == "root":
-            ids = _part(order,ds.table["n"],ds.table["t"],rank,world)
-            _root_part(net,ds,ids,device,paths[rank])
+            ids = _part(order,ds.table["n"],ds.table["t"],rank,world,budgets)
+            _root_part(net,ds,ids,device,paths[rank],6 if budgets is None else budgets[rank])
         else:
-            ids = _part(order,ds.parents["N"],ds.parents["T"],rank,world)
-            _point_part(net,ds,ids,device,paths[rank])
+            ids = _part(order,ds.parents["N"],ds.parents["T"],rank,world,budgets,stage="point")
+            _point_part(net,ds,ids,device,paths[rank],6 if budgets is None else budgets[rank])
     except Exception as exc:
         error = f"rank {rank}: {type(exc).__name__}: {exc}"
     errors = [error]*world
@@ -247,8 +300,8 @@ def _run_stage(stage,net,ds,order,device,workdir,rank,world):
     return result[0]
 
 
-def validate(net,ds,device,workdir,*,indices=None):
-    """All ranks call with the identical dev dataset and step directory."""
+def validate(net,ds,device,workdir,*,indices=None,budgets=None):
+    """All ranks share a dev dataset, step directory and optional six-rank memory budgets."""
     device = torch.device(device)
     if getattr(ds,"split","validation") != "validation":
         raise ValueError("Only validation data are allowed for model selection")
@@ -269,8 +322,8 @@ def validate(net,ds,device,workdir,*,indices=None):
     try:
         torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
         net.eval()
-        report = _run_stage("root",net,ds,order,device,workdir,rank,world)
-        report.update(_run_stage("point",net,ds,parents,device,workdir,rank,world))
+        report = _run_stage("root",net,ds,order,device,workdir,rank,world,budgets)
+        report.update(_run_stage("point",net,ds,parents,device,workdir,rank,world,budgets))
         report["score"] = (report["root_map"]+report["point_ap"])*.5
         if rank == 0:
             atomic_json(workdir/"selection.json",report)

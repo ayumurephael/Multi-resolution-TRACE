@@ -7,6 +7,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 from .config import JointConfig
 from .joint_step import prepare_primary, batch_of, Objective, update
+from .joint_pack import pack_small
 from .model import SRSAACER
 from .train import execution_config
 
@@ -83,7 +84,10 @@ def parity(device):
         report.update(gradient_max=delta.max().item(),gradient_relative_l2=rel)
         if not rel < 5e-5:
             raise AssertionError(report)
-    actual=update(mx,optimizer(net),1,bundle(rank),device,6,inspect=check,amp=False)
+    local,counts,_ = bundle(rank)
+    packed = pack_small(local,2)
+    assert len(packed) == len(local)-2
+    actual=update(mx,optimizer(net),1,(packed,counts,None),device,6,inspect=check,amp=False)
     if rank==0:
         assert actual["counts"]==expected["counts"]
         for key in ("loss","numerators","grad_norm"):

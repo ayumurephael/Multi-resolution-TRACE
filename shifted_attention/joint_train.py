@@ -15,7 +15,7 @@ import torch.distributed as dist
 from .joint_data import JointData
 from .joint_runtime import (start,sync,git_commit,read,write,digest,gather,log,memory,GIB,
                             new_model,train_contract,snapshot,restore,schedule_budget,certify,
-                            hours,WORLD,PILOT_START,STEPS,SELECT)
+                            hours,WORLD,PILOT_START,STEPS,SELECT,finish_steps)
 from .joint_step import read_step,update
 from .joint_validation import validate
 from .train import publish_checkpoint
@@ -91,7 +91,7 @@ def preflight(args,device,sha):
         observe()
     avg=float(np.mean(times))
     log(folder,"timing",mean=avg,p95=float(np.quantile(times,.95)),lower_hours=hours(avg,0,0))
-    if hours(avg,0,0)>48:
+    if hours(avg,0,0)>48 and not finish_steps():
         if not device.index:
             write(folder/"not_admitted.json",dict(reason="step_time",mean=avg,hours_min=hours(avg,0,0)))
         return
@@ -130,13 +130,13 @@ def complete_gate(args,device,sha,ds,val):
     if len(after)!=len(before) or not all(torch.equal(a,b) for a,b in zip(before,after)):
         raise ValueError("State round trip failed")
     del before,after
-    report=validate(net,val,device,f/"selection-probe")
+    report=validate(net,val,device,f/"selection-probe",budgets=budgets)
     peaks=gather(memory(device))
     for peak,old in zip(peaks,timing["peaks"]):
         for key in ("allocated_gib","reserved_gib"):
             peak[key]=max(peak[key],old[key])
         peak["free_gib"]=min(peak["free_gib"],old["free_gib"])
-    receipt=certify(timing["times"],peaks,report,max(gather(cost)))
+    receipt=certify(timing["times"],peaks,report,max(gather(cost)),finish=finish_steps())
     if not device.index:
         receipt.update(contract=contract,timing_sha=digest(f/"timing.json"))
         write(f/"admission.json",receipt)
@@ -149,7 +149,8 @@ def formal(args,device,sha,ds,val):
     budgets=receipt["contract"]["budgets"]
     contract=train_contract(sha,ds,val,budgets)
     timing=read(folder/"timing.json")
-    check=certify(timing["times"],receipt["cards"],receipt["selection"],receipt["save_seconds"])
+    check=certify(timing["times"],receipt["cards"],receipt["selection"],receipt["save_seconds"],
+                  finish=finish_steps())
     if (not receipt["passed"] or receipt["timing_sha"]!=digest(folder/"timing.json") or
             contract!=receipt["contract"] or not check["passed"] or timing["sha"]!=sha):
         raise RuntimeError("Formal run lacks a valid admission for this data and commit")
@@ -174,6 +175,7 @@ def formal(args,device,sha,ds,val):
     log(out,"start",sha=sha,cursor=done,forecast=receipt["hours"])
     tic=sync(device)
     start_wall=read(out/"run.json")["started"]
+    limit=math.inf if finish_steps() else 47.9*3600
     last_save=done
     history=deque(maxlen=200)
     for j,pack in stream(ds,range(done+1,STEPS+1),device,budgets):
@@ -189,7 +191,6 @@ def formal(args,device,sha,ds,val):
         winner=False
         # Preserve a resumable update before running out of time inside a validation.
         # The external deadline is independent of the NCCL group.
-        limit=47.9*3600
         select_cost=sum(receipt["selection"][k] for k in ("point_seconds","root_seconds"))
         if j+1 in SELECT and any(gather(time.time()-start_wall+1.1*select_cost>limit)):
             path=out/f"step-{j:06d}.pt"
@@ -199,15 +200,17 @@ def formal(args,device,sha,ds,val):
             log(out,"time_limit_pause",step=j,resume_from=j)
             return
         if j in SELECT:
-            metrics=validate(net,val,device,out/f"selection-{j:06d}")
+            metrics=validate(net,val,device,out/f"selection-{j:06d}",budgets=budgets)
             if best is None or metrics["score"]>best["score"]:
                 best=dict(step=j,score=metrics["score"])
                 winner=True
             log(out,"selection",step=j,**metrics,best=best)
         # All ranks agree on a hard time stop. Preserve a resumable checkpoint.
-        stop=torch.tensor([int(time.time()-start_wall>47.9*3600)],dtype=torch.int32,device=device)
-        dist.all_reduce(stop,op=dist.ReduceOp.MAX)
-        stop=bool(stop.item())
+        stop=False
+        if math.isfinite(limit):
+            flag=torch.tensor([int(time.time()-start_wall>limit)],dtype=torch.int32,device=device)
+            dist.all_reduce(flag,op=dist.ReduceOp.MAX)
+            stop=bool(flag.item())
         if j%1000==0 or stop:
             path=out/f"step-{j:06d}.pt"
             seconds=snapshot(path,net,opt,contract,j,best,device)

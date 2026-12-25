@@ -10,6 +10,7 @@ import torch.distributed as dist
 from torch import nn
 
 from .gw_placement import place
+from .joint_pack import pack_small
 from .occupancy import training_pair
 from .raw_views import reconstruction_count
 from .train import learning_rate, masks, masked_bce_sum, reconstruction_coordinates, task_weights
@@ -45,9 +46,31 @@ def cards_for(budgets):
                              for n in (1,4,8,16,32,64,128)}) for b in budgets]
 
 
-def placement(shapes, pairs, short_shape, budgets):
-    if len(shapes)!=24 or len(budgets)!=6 or len(pairs)!=3:
-        raise ValueError("Only the six-card, global-24 recipe is supported")
+def _bounded_main(shapes, budgets):
+    """LPT on eligible ranks. A rank can receive its first job in the pair/crop pass."""
+    if sum(b>=6 for b in budgets)<3 or sum(b<=1 for b in budgets)>1:
+        raise RuntimeError("Need at least three wide ranks and at most one narrow rank")
+    caps = [8192*128 if b>=6 else 131072 if b>=2 else 32768 for b in budgets]
+    work = []
+    for slot,(t,n) in enumerate(shapes):
+        if not (0<t<=8192 and 0<n<=128):
+            raise ValueError("Primary window outside measured shape range")
+        cells = t*n
+        kinds = ("clean","masked") if cells>=131072 else ("joint",)
+        for kind in kinds:
+            work.append((estimate(t,n,kind),cells,slot,kind))
+    groups = [[] for _ in budgets]
+    load = [0.]*len(budgets)
+    for cost,cells,slot,kind in sorted(work,key=lambda row:-row[0]):
+        # Same rematerialization penalty as cards_for. Rank breaks exact ties.
+        finish,r = min((load[r]+cost*(1.25 if cells>32768 and b<12 else 1.),r)
+                       for r,b in enumerate(budgets) if cells<=caps[r])
+        groups[r].append(Job(kind,slot,cost))
+        load[r] = finish
+    return groups,load
+
+
+def _wide_main(shapes, budgets):
     base = place(shapes,cards_for(tuple(budgets)))
     if base is None:
         raise RuntimeError("No valid six-card placement")
@@ -61,9 +84,21 @@ def placement(shapes, pairs, short_shape, budgets):
             kinds = ("clean","masked") if kind=="joint" and t*n>=131072 else (kind,)
             jobs.extend(Job(k,i,estimate(t,n,k)) for k in kinds)
         groups.append(jobs)
-    load = [sum(j.cost for j in lane) for lane in groups]
+    return groups,[sum(j.cost for j in lane) for lane in groups]
+
+
+def placement(shapes, pairs, short_shape, budgets):
+    if len(shapes)!=24 or len(budgets)!=6 or len(pairs)!=3:
+        raise ValueError("Only the six-card, global-24 recipe is supported")
+    bounded = min(budgets)<6
+    groups,load = (_bounded_main if bounded else _wide_main)(shapes,budgets)
     def put(job):
-        r = min(range(6),key=lambda x:(load[x]+job.cost,x))
+        eligible = range(6)
+        if bounded and job.kind=="pair":
+            _,t,n,_,_ = pairs[job.slot]
+            if n*min(t,2048)>32768:
+                eligible = [r for r,b in enumerate(budgets) if b>=2]
+        r = min(eligible,key=lambda x:(load[x]+job.cost,x))
         groups[r].append(job)
         load[r] += job.cost
     extras = []
@@ -73,6 +108,10 @@ def placement(shapes, pairs, short_shape, budgets):
     for job in sorted(extras,key=lambda j:-j.cost):
         put(job)
     put(Job("short",0,estimate(*short_shape,"short")))
+    # Primary jobs fill at least three wide lanes or their eligible substitutes.
+    # Every pair can fill a still-empty non-narrow lane. The crop fits any rank.
+    if not all(groups):
+        raise RuntimeError("Every rank must receive a real task before DDP synchronization")
     return groups
 
 
@@ -127,7 +166,7 @@ def read_step(ds,step,rank,budgets,*,stress=False):
             b,c = prepare_primary(ds[i],j.kind,uid,17)
             local += c
         work.append((j.kind,b))
-    return work,local,[[[j.kind,j.slot] for j in lane] for lane in groups]
+    return pack_small(work,budgets[rank]),local,[[[j.kind,j.slot] for j in lane] for lane in groups]
 
 
 def root_numerator(out,b,cfg):
@@ -183,7 +222,7 @@ class Objective(nn.Module):
         return loss,log
 
 
-def update(module,opt,step,bundle,device,world,*,inspect=None,amp=True):
+def update(module,opt,step,bundle,device,world,*,inspect=None,amp=True,trace=None):
     items,local,_=bundle
     counts=local.to(device)
     if world>1:
@@ -192,6 +231,10 @@ def update(module,opt,step,bundle,device,world,*,inspect=None,amp=True):
     opt.zero_grad(set_to_none=True)
     totals=torch.zeros(8,device=device,dtype=torch.float64)
     for i,(kind,b) in enumerate(items):
+        if trace is not None:
+            stamp=torch.cuda.Event(enable_timing=True)
+            stamp.record()
+            trace.append((kind,list(b["values"].shape),stamp))
         last=i+1==len(items)
         ctx=module.no_sync() if world>1 and not last else nullcontext()
         with ctx:
@@ -199,6 +242,10 @@ def update(module,opt,step,bundle,device,world,*,inspect=None,amp=True):
                 loss,log=module(kind,b,weights,world,last)
             loss.backward()
             totals+=log
+    if trace is not None:
+        stamp=torch.cuda.Event(enable_timing=True)
+        stamp.record()
+        trace.append(("done",[],stamp))
     if world>1:
         dist.all_reduce(totals)
     if inspect is not None:

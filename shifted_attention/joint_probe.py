@@ -54,9 +54,12 @@ def main():
                 tic=sync(device)
                 pack=read_step(ds,step,rank,budgets)
                 io=time.monotonic()-tic
-                report=update(model,opt,step,pack,device,6)
+                events=[]
+                report=update(model,opt,step,pack,device,6,trace=events)
                 elapsed=sync(device)-tic
-                stats=gather(dict(memory(device),read_seconds=io,local=len(pack[0])))
+                tasks=[[a,b,round(e.elapsed_time(f),2)]
+                       for (a,b,e),(_,_,f) in zip(events,events[1:])]
+                stats=gather(dict(memory(device),read_seconds=io,local=len(pack[0]),tasks=tasks))
                 log(a.dest,"diagnostic_update",repeat=i,seconds=elapsed,cards=stats,**report)
     finally:
         dist.destroy_process_group()

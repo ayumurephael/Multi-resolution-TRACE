@@ -17,6 +17,8 @@ export SSTER_DATA_SRC="$GEN"
 export PYTHONPATH="$GEN:/data1/zhangchen/2026-11-26/vendor"
 export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5 CUDA_DEVICE_ORDER=PCI_BUS_ID NVIDIA_TF32_OVERRIDE=0
 export PYTORCH_ALLOC_CONF=expandable_segments:True MRTRACE_ROUTE_REFERENCE=0
+export MRTRACE_FINISH_STEPS="${MRTRACE_FINISH_STEPS:-0}"
+[[ "$MRTRACE_FINISH_STEPS" =~ ^[01]$ ]] || exit 33
 test "$(git rev-parse HEAD)" = "$VERIFIED_SHA" && test -z "$(git status --porcelain)" || exit 31
 mkdir -p "$OUT"
 exec 9>"$ROOT/job.lock"
@@ -30,7 +32,7 @@ check() {
 }
 phase() {
     local cmd=()
-    if [[ "$1" = train ]]; then
+    if [[ "$1" = train && "$MRTRACE_FINISH_STEPS" = 0 ]]; then
         cmd=(timeout --kill-after=30s 172770s)
     fi
     "${cmd[@]}" "${base[@]}" shifted_attention.joint_train "$1" "${inputs[@]}" "${@:2}"
@@ -52,6 +54,13 @@ wait_memory() {
         sleep 120
     done
 }
+wait_placement() {
+    until python3 launch_joint/capacity.py "$OUT"; do
+        echo "$(date -u +%FT%TZ) waiting for an admissible six-H100 placement"
+        nvidia-smi --query-gpu=index,memory.free,utilization.gpu --format=csv,noheader
+        sleep 60
+    done
+}
 case "$mode" in
     verify) check ;;
     probe) shift; "${base[@]}" shifted_attention.joint_probe "$OLD" "$CACHE" "$OUT/diagnostic" "$@" ;;
@@ -64,17 +73,17 @@ case "$mode" in
             check
         fi
         if [[ ! -f "$OUT/timing.json" ]]; then
-            # Split rematerialized 8192 x 128 used 10.87 GiB reserved. Allow
-            # driver/DDP overhead plus the 8 GiB floor. Live stress measurement is mandatory.
-            wait_memory 22528
+            # Only ranks with full-window capacity may run the largest main views.
+            wait_placement
             phase pilot
             test -s "$OUT/timing.json" || { echo 'NOT ADMITTED: throughput'; exit 42; }
         fi
         wait_for "$CACHE/plans/train/_SUCCESS"
         wait_for "$CACHE/plans/validation/_SUCCESS"
-        wait_memory 22528
+        wait_placement
         phase qualify
         python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["passed"] else 43)' "$OUT/admission.json"
+        wait_placement
         phase train
         ;;
     *) echo "Expected auto, verify, probe, pilot, qualify, or train"; exit 2 ;;

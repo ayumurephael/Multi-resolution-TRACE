@@ -273,9 +273,12 @@ class SRSA(nn.Module):
             encoded = self.encode(*self._masked_inputs(tokens,valid,selected,time,row_valid,pos,pad))
         elif encoded.shape != (*valid.shape,self.config.final_width):
             raise ValueError("Pre-encoded reconstruction stream has an unexpected shape")
-        memory = encoded[selected]
-        observed = observed_pad.unflatten(-1,(-1,w))[selected]
-        target = F.pad(values.transpose(1,2),(0,pad)).unflatten(-1,(-1,w))[selected]
+        # Reuse a single ordered list of (batch, channel, patch) coordinates.
+        # CUDA boolean indexing would synchronize once for each tensor.
+        idx = selected.reshape(-1).nonzero(as_tuple=True)[0]
+        memory = encoded.reshape(-1,encoded.size(-1)).index_select(0,idx)
+        observed = observed_pad.reshape(-1,w).index_select(0,idx)
+        target = F.pad(values.transpose(1,2),(0,pad)).reshape(-1,w).index_select(0,idx)
         def reconstruct(x,y,measured):
             prediction = self._reconstruct_tokens(x)
             accum_type = torch.float64 if prediction.dtype == torch.float64 else torch.float32
@@ -453,7 +456,9 @@ class SRSAACER(SRSA):
         w = self.config.patch_width
         if observed_pad.shape != (b,n,p*w) or observed_pad.dtype != torch.bool:
             raise ValueError("TRACE requires the real padded point mask [B,N,P*W]")
-        step = min(self.config.patch_chunk_size, max(1, 8192 // (b*n*w)))
+        cells = 32768 if (getattr(self.config,"occupancy",False) and
+                          self.activation_extra_gib >= 12 and remat) else 8192
+        step = min(self.config.patch_chunk_size, max(1, cells // (b*n*w)))
         # Each decoder strip pools all channels. Rematerialization covers unpatch,
         # point pooling and ordered compression together, without caching dense point tokens.
         def decode(h, obs):

@@ -267,7 +267,7 @@ def tokenize_at(net,x,seen,clock,rows,d):
 
 
 def forward(net,values,observed,time,channel_valid,row_valid,reconstruction_mask,
-            reconstruction_only,tasks):
+            reconstruction_only,tasks,*,root_span=None):
     if tasks not in ("both","rca","tsad"):
         raise ValueError("Unknown tasks")
     if tasks != "tsad" and not hasattr(net, "acer_q"):
@@ -292,6 +292,10 @@ def forward(net,values,observed,time,channel_valid,row_valid,reconstruction_mask
         enhanced = net.atf(features,masks,clocks,valid_clocks,net._run,remat,tasks=="rca")
         fine,E = net.point_evidence(enhanced[1],obs[1],remat,need_tsad=tasks!="rca",
                                     need_rca=tasks!="tsad")
+        if root_span is not None:
+            # Keep all evidence and all receivers through ATF. Restrict only ACER queries.
+            return {"root_rounds": net.local_root_rounds(enhanced[1], E, masks[1], *root_span),
+                    "patch_valid": masks[1]}
         if tasks != "tsad":
             out["root_logits"],out["root_valid"] = net.root_from_evidence(
                 enhanced[1],E,masks[1],remat)

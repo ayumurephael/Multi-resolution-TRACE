@@ -363,15 +363,9 @@ for label, sub in (("release", table), ("seed17_720k", table[idx])):
 
 ## I.8　推理与诊断
 
-### I.8.1　外部六尺度与内部三尺度明确分离
+### I.8.1　整文件检测
 
-MR-TRACE(ZS) 的整文件检测通过 `evaluation/softplus.py::SixScaleSoftplus` 执行六个外部视图的推理。每次模型调用都保留三个内尺度。外部输入是 $[T_{\rm file},N]$ 原始记录。每个外倍率 $r\in\{1,2,4,8,16,32\}$ 独立从完整原序列按连续 $r$ 行求逐通道有限值均值，块内全缺置 NaN。尾块保留。块中心为 $(a+b-1)/2$，$[a,b)$ 为其实际原始行区间。
-
-在每个外视图内用长度 2,048、步长 512，若末端未覆盖则追加右对齐窗口且去重。短视图单次使用实际长度。每窗每通道仅用有限值求中位数和 IQR。若 IQR 小于 $10^{-3}$，尺度取 1，否则取 $\max(10^{-3},\mathrm{IQR}/1.349)$。整窗全缺通道中心零、尺度一。减中心除尺度后裁至 $[-30,30]$，无效值填零保留掩码。使用窗内行号作 FP64 时钟，`eval()` 加 `inference_mode()`，调用 `tasks="tsad"`。
-
-MR-TRACE(ZS) 将每个视图同一位置上有效的细尺度 logit 用 FP64 求算术平均，并保留覆盖次数。原生视图保留每个点的 logit。其余视图按实际块中心 $c_j$ 对齐到原始时间轴。时刻 $t$ 取覆盖区间 $[c_j-6r,c_j+6r)$ 包含该时刻的所有块中的最大 logit。尾块用真实中心。没有有效窗覆盖的位置以零记录，原生视图无覆盖的行最终得分设为零。
-
-[`_mr_trace_grid.py`](../../shifted_attention/evaluation/_mr_trace_grid.py) 中的 `fuse(level, n)` 从六条窗均值曲线重放完整评分。字典键依次为 `z1`、`z2`、`z4`、`z8`、`z16`、`z32`，每条曲线包含 $\lceil n/r\rceil$ 个有限 logit。`_restore` 对齐各曲线，`_fuse` 将六行对齐后的 logit 合并为长度 $n$ 的非负连续分数。数值越大，异常证据越强。`Predictor.anomaly` 用于单独的事件评测。
+发布权重的 U、M 评分入口是 `evaluation.mr_trace.score`，输入有限的一维序列或二维观测矩阵，输出每个时间点的连续分数。逐文件重放使用 [`_mr_trace_grid.py`](../../shifted_attention/evaluation/_mr_trace_grid.py) 的 `fuse(level, observations, device="cpu")`。`observations` 传入相同清洗口径和行序的观测值。`level` 包含 `z1,z2,z4,z8,z16,z32` 或对应的 `s` 前缀键，每条曲线包含 $\lceil n/r\rceil$ 个有限 logit。`calibrated_scores(level, n)` 仅用于诊断中间分数。最终值可为负，越大表示异常证据越强。`Predictor.anomaly` 用于单独的事件评测。
 
 ### I.8.2　给定事件的通道定位
 

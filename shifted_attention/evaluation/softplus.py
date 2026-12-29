@@ -3,7 +3,7 @@ import numpy as np
 import torch
 
 from ..config import ACERConfig, GainMultiResolutionConfig
-from ._mr_trace_grid import SCALES, _fuse, _restore, _softplus, block_view
+from ._mr_trace_grid import SCALES, _restore, block_view, fuse
 from .inference import normalizer, starts
 
 GRIDS = {"six": SCALES, "native": (1,)}
@@ -99,27 +99,35 @@ class SixScaleSoftplus:
         if x.ndim != 2 or min(x.shape) < 1:
             raise ValueError("Expected non-empty [time, channels] observations")
         if self.zero_shot:
-            restored = np.empty((len(SCALES), len(x)), dtype=np.float64)
+            raw = {}
         else:
             total = np.zeros(len(x), dtype=np.float64)
             clock = np.arange(len(x))
-        for i, r in enumerate(self.resolutions):
+        for r in self.resolutions:
             view, centers = block_view(x, r)
             logits, counts = self._view_logits(view)
             if r == 1:
                 native_counts = counts
             if self.zero_shot:
-                aligned = _restore(logits, len(x), r)
-                restored[i] = aligned
+                raw[f"z{r}"] = logits
                 if on_grid is not None:
-                    positive = _softplus(aligned)
+                    aligned = _restore(logits, len(x), r)
+                    positive = np.logaddexp(0., aligned)
             else:
                 aligned = np.interp(clock, centers, logits)
                 positive = np.logaddexp(0., aligned)
                 total += positive
             if on_grid is not None:
                 on_grid(r, centers, logits, counts, aligned, positive)
-        score = _fuse(restored) if self.zero_shot else total / len(self.resolutions)
+        if self.zero_shot:
+            # TSB-AD drops incomplete rows before inference. The diagnostic API can
+            # also receive masked rows. Keep the original timeline for that case.
+            if not np.isfinite(x).all():
+                center, _ = normalizer(x)
+                x = np.where(np.isfinite(x), x, center)
+            score = fuse(raw, x, device=self.device)
+        else:
+            score = total / len(self.resolutions)
         return np.where(native_counts > 0, score, 0.), native_counts
 
     def decision_function(self, observations):

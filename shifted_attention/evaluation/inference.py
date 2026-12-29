@@ -133,8 +133,7 @@ class Predictor:
         from .softplus import SixScaleSoftplus
         return SixScaleSoftplus(self.model, grid=grid).score_with_coverage(observations)
 
-    @torch.inference_mode()
-    def window(self, series, time, stats, *, tasks="both"):
+    def _window_tensors(self, series, time, stats, tasks, *, root_span=None):
         if self.tsad_only and tasks != "tsad":
             raise ValueError("TSAD-only release does not contain a localizer")
         center, scale = stats
@@ -142,11 +141,17 @@ class Predictor:
         values = np.where(valid, np.clip((series - center) / scale, -30, 30), 0)
         def tensor(x, dtype):
             return torch.as_tensor(np.ascontiguousarray(x), dtype=dtype, device=self.device).unsqueeze(0)
+        kwargs = {"tasks": tasks} if self.is_acer else {}
+        if root_span is not None:
+            kwargs["root_span"] = root_span
         with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.use_bfloat16):
-            result = self.model(tensor(values, torch.float32), tensor(valid, torch.bool),
-                                tensor(time - time[0], torch.float64),
-                                tensor(np.ones(series.shape[1], dtype=bool), torch.bool),
-                                **({"tasks":tasks} if self.is_acer else {}))
+            return self.model(tensor(values, torch.float32), tensor(valid, torch.bool),
+                              tensor(time - time[0], torch.float64),
+                              tensor(np.ones(series.shape[1], dtype=bool), torch.bool), **kwargs)
+
+    @torch.inference_mode()
+    def window(self, series, time, stats, *, tasks="both"):
+        result = self._window_tensors(series, time, stats, tasks)
         return {k: (v[0].float() if k.endswith("_logits") else v[0]).detach().cpu().numpy()
                 for k, v in result.items()
                 if k in ("root_logits", "root_valid", "anomaly_logits", "anomaly_valid")}
@@ -171,6 +176,39 @@ class Predictor:
             hits[rel:rel + b-a] += valid
         mean = np.divide(total, hits, where=hits>0, out=np.zeros_like(total))
         return np.where(hits>0, 1/(1+np.exp(-np.clip(mean,-700,700))), 0), hits
+
+    @torch.inference_mode()
+    def root_local(self, series, time, a, b, ref=None):
+        """Local event ranking for [a,b). Output scores are not probabilities.
+
+        Use the original negative-polarity single pass, 4 pre-onset and 8 onset/post
+        patches, cross-channel LSE4 correction, temporal max and three-round EMA.
+        """
+        if self.tsad_only or not self.is_mr or self.model.config.patch_width != 8:
+            raise ValueError("Local ranking requires a joint MR-TRACE checkpoint")
+        series, time = np.asarray(series), np.asarray(time)
+        if (series.ndim != 2 or series.shape[1] < 2 or time.shape != (len(series),)
+                or not 0 < a < b <= len(series)):
+            raise ValueError("Local ranking requires two or more channels, a valid event and prehistory")
+        h = int(min(256, a, b - a))
+        anchor = h // 8
+        bounds = max(0, anchor - 4), min((2 * h + 7) // 8, anchor + 8)
+        reference = ref if ref is not None and len(ref) else series[max(0, a - 512):a]
+        center, scale = normalizer(np.asarray(reference))
+        window = slice(a - h, a + h)
+        # Negate observations and their center together. Avoid unsigned integer wraparound.
+        x = series[window]
+        if not np.issubdtype(x.dtype, np.floating):
+            x = x.astype(np.float64)
+        out = self._window_tensors(-x, time[window], (-center, scale), "rca", root_span=bounds)
+        if not out["patch_valid"].all().item():
+            raise ValueError("Local ranking requires all channels to have observations in every patch")
+        z = out["root_rounds"][0].double()
+        if not torch.isfinite(z).all().item():
+            raise ValueError("Nonfinite local root logits")
+        normalized = z - torch.logsumexp(4 * z, dim=1, keepdim=True) / 4
+        scores = (normalized.amax(-1) * z.new_tensor((.60, .24, .16))[:, None]).sum(0)
+        return scores.cpu().numpy(), np.ones(series.shape[1], dtype=bool), 1
 
     def root(self, series, time, a, b, ref=None):
         if self.tsad_only:

@@ -333,10 +333,13 @@
     "physical_placement": "shape-qualified-joint-or-split-with-ordinal-audit"
   },
   "benchmark": {
-    "id": "mr-trace-zs-v1",
+    "id": "mr-trace-zs-v2",
     "name": "MR-TRACE(ZS)",
-    "split": "TSB-AD-M-Eva",
-    "files": 180,
+    "split": [
+      "TSB-AD-U-Eva",
+      "TSB-AD-M-Eva"
+    ],
+    "files": 530,
     "official_metrics_sha": "303dffbfc11612995b17b06633f8c9d0ea0e38e5",
     "period_input": "first_feature_csv_precision_rank1",
     "outer_scales": [
@@ -359,7 +362,8 @@
       "mr_inference_with_window_native_statistics",
       "mean_overlapping_fine_logits",
       "restore_native_and_max_12d_logits",
-      "within_series_pooling"
+      "calibrate",
+      "guard8_768_lin"
     ],
     "score_dtype": "float64",
     "primary": "VUS-PR",
@@ -381,7 +385,16 @@
       "interval_per_contrast": 0.975
     },
     "rca_window": 512,
-    "rca_stride": 128
+    "rca_stride": 128,
+    "files_by_split": {
+      "U": 350,
+      "M": 180
+    },
+    "entrypoint": "shifted_attention.evaluation.mr_trace.score",
+    "detector_parameters": {
+      "U": 11773360,
+      "M": 23176951
+    }
   },
   "output_revision": "2026-12-17",
   "mechanism": {

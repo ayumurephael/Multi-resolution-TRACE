@@ -128,7 +128,12 @@ def aggregate(rows):
     return {"ranking":summary,"status_counts":dict(counts),"outside":outside_summary}
 
 
-def score_record(model,base,rec,threshold):
+def score_record(model,base,rec,threshold,*,root_readout="full"):
+    if root_readout not in ("full", "local-4x8"):
+        raise ValueError("Unknown root readout")
+    local = root_readout == "local-4x8"
+    if local and (threshold is not None or not hasattr(model, "root_local")):
+        raise ValueError("Local ranking requires a joint MR-TRACE predictor and given events")
     path = base/rec["file"]
     if digest(path)!=rec["sha256"]:
         raise ValueError(f"Input checksum mismatch: {path}")
@@ -153,7 +158,8 @@ def score_record(model,base,rec,threshold):
     cache = {}
     def infer(span):
         if span not in cache:
-            cache[span] = model.root(x,t,*span,ref=ref)
+            predict = model.root_local if local else model.root
+            cache[span] = predict(x,t,*span,ref=ref)
         return cache[span]
     def make_row(e,span,mode):
         row = dict(dataset=rec["dataset"],release=rec["release"],truth_unit=rec["truth_unit"],
@@ -173,7 +179,11 @@ def score_record(model,base,rec,threshold):
             means = np.array([prob[j].mean() for j in ix])
             row.update(scored_span=list(span),windows=windows,scores=scores.tolist(),
                        evidence=[bool(evidence[j].any()) for j in ix],max_score=float(scores.max()))
-            if not isinstance(model,Severity):
+            if local:
+                h = min(256, span[0], span[1] - span[0])
+                row.update(root_readout=root_readout, score_type="ranking",
+                           input_span=[span[0] - h, span[0] + h])
+            elif not isinstance(model,Severity):
                 row["max_probability"] = row["max_score"]
         if e["status"]=="outside":
             return row
@@ -223,9 +233,12 @@ def run(args):
             identity["system"] = model.model.config.system
         if model.is_mr:
             identity["fusion_mode"] = model.model.config.fusion_mode
+    readout = getattr(args, "root_readout", "full")
+    if readout == "local-4x8":
+        identity.update(root_readout=readout, score_type="ranking")
     rows, alarms = [],[]
     for rec in ledger:
-        scores, detection = score_record(model,args.data,rec,args.threshold)
+        scores, detection = score_record(model,args.data,rec,args.threshold,root_readout=readout)
         rows.extend(scores)
         if detection is not None:
             alarms.append(detection)

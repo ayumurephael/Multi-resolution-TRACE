@@ -457,14 +457,18 @@ class SRSAACER(SRSA):
         c = acer_attention(q,k,v,self.acer_lag,m,e_ok,query_start=start)
         return self._conditioned_score(H,q0,c.permute(0,2,3,1,4).reshape_as(H),m)
 
-    def _slot_root_scores(self,H,k,v,m,e_ok,remat):
-        from .acer_slot import slot_attention
-        cfg = self.config
-        backend = cfg.acer_backend
+    def _slot_backend(self, H):
+        backend = self.config.acer_backend
         if backend == "auto" and not self.training and H.is_cuda and H.shape[1] > 128:
             # The fused kernel tiles at most 128 channel lanes. Keep *all* receivers
             # in the exact streaming reduction on larger external evaluation series.
             backend = "tiled"
+        return backend
+
+    def _slot_root_scores(self,H,k,v,m,e_ok,remat):
+        from .acer_slot import slot_attention
+        cfg = self.config
+        backend = self._slot_backend(H)
         if cfg.is_trace:
             return self._iterated_slot_scores(H, k, v, m, e_ok, backend, remat)
         scores = []
@@ -518,13 +522,14 @@ class SRSAACER(SRSA):
         state = masked_rows(residual+self.acer_ff(self.acer_ffnorm(residual)), valid)
         return state, memory
 
-    def _trace_strip(self, H, k, v, valid, e_ok, start, backend):
+    def _trace_strip(self, H, k, v, valid, e_ok, start, backend, all_rounds=False):
         """A target patch strip retains all competing receivers and all window evidence keys."""
         from .acer_slot import slot_attention
         cfg = self.config
         state = masked_rows(H, valid)
         dtype = torch.float64 if H.dtype == torch.float64 else torch.float32
         memory = torch.zeros_like(state, dtype=dtype)
+        rounds = [] if all_rounds else None
         for _ in range(cfg.acer_iterations):
             q0, q = self._query_heads(state)
             context = slot_attention(q,k,v,valid,e_ok,self.acer_lag,query_start=start,
@@ -541,6 +546,10 @@ class SRSAACER(SRSA):
                                                         memory[:,sl],valid[:,sl]))
                 state = torch.cat([h for h,_ in outputs],dim=1)
                 memory = torch.cat([s for _,s in outputs],dim=1)
+            if all_rounds:
+                rounds.append(torch.where(valid, self.root_score(state).squeeze(-1), 0.))
+        if all_rounds:
+            return torch.stack(rounds, dim=1)
         return torch.where(valid, self.root_score(state).squeeze(-1), 0.)
 
     def _iterated_slot_scores(self, H, k, v, valid, e_ok, backend, remat):
@@ -550,13 +559,39 @@ class SRSAACER(SRSA):
                                     rematerialize=remat)
                           for a in range(0,H.shape[2],step)],dim=-1)
 
+    def _evidence_kv(self, E):
+        """One full window of keys and values shared across receivers and rounds."""
+        e0 = self.acer_enorm(E)
+        return tuple(f(e0).unflatten(-1, (self.config.readout_heads, -1)).transpose(1, 2).contiguous()
+                     for f in (self.acer_k, self.acer_v))
+
+    def local_root_rounds(self, H, E, valid, start, stop):
+        """Return [B,rounds,N,stop-start] logits with absolute fine-patch coordinates.
+
+        Only receiver queries are local. All channels compete before channel tiling,
+        and every round reads the original full-window evidence with updated queries.
+        """
+        if not self.config.is_trace or not hasattr(self, "acer_q"):
+            raise ValueError("Local queries require a joint TRACE model")
+        if (H.ndim != 4 or H.shape[:-1] != valid.shape or
+                E.shape != (H.shape[0], H.shape[2], H.shape[3])):
+            raise ValueError("Expected full-window H[B,N,P,D], E[B,P,D] and valid[B,N,P]")
+        if type(start) is not int or type(stop) is not int or not 0 <= start < stop <= H.shape[2]:
+            raise ValueError("Invalid half-open receiver patch range")
+        k, v = self._evidence_kv(E)
+        e_ok = valid.any(1)
+        backend = self._slot_backend(H)
+        tiles = []
+        for lo in range(start, stop, self.config.acer_query_tile):
+            hi = min(stop, lo + self.config.acer_query_tile)
+            tiles.append(self._trace_strip(H[:, :, lo:hi], k, v, valid[:, :, lo:hi],
+                                           e_ok, lo, backend, all_rounds=True))
+        return tiles[0] if len(tiles) == 1 else torch.cat(tiles, dim=-1)
+
     def root_from_evidence(self,H,E,m,remat=False,*,return_blocks=False):
         cfg = self.config
         e_ok = m.any(1)
-        e0 = self.acer_enorm(E)
-        # Shared once per sample, across all receiver channels and query tiles.
-        k,v = (f(e0).unflatten(-1,(cfg.readout_heads,-1)).transpose(1,2).contiguous()
-               for f in (self.acer_k,self.acer_v))
+        k, v = self._evidence_kv(E)
         if isinstance(cfg, SlotACERConfig):
             block = self._slot_root_scores(H,k,v,m,e_ok,remat)
         else:
@@ -585,11 +620,14 @@ class SRSAACER(SRSA):
         return self.root_from_evidence(encoded,self.evidence(encoded,valid,False),valid)
 
     def forward(self, values, observed, time, channel_valid, row_valid=None, reconstruction_mask=None, *,
-                reconstruction_only=False, tasks="both"):
+                reconstruction_only=False, tasks="both", root_span=None):
+        if root_span is not None and (not hasattr(self, "atf") or self.training or
+                                      tasks != "rca" or reconstruction_mask is not None):
+            raise ValueError("Local queries require a clean MR-TRACE evaluation with tasks='rca'")
         if hasattr(self, "atf"):
             from .multiresolution import forward
             return forward(self,values,observed,time,channel_valid,row_valid,
-                           reconstruction_mask,reconstruction_only,tasks)
+                           reconstruction_mask,reconstruction_only,tasks,root_span=root_span)
         if tasks not in ("both","tsad","rca"):
             raise ValueError("Expected tasks='both', 'tsad', or 'rca'")
         tokens, valid, obs, pos = self._tokenize_with_positions(values,observed,time,channel_valid,row_valid)

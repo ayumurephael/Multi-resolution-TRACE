@@ -16,6 +16,7 @@ import torch
 from .assets import TSB_REV, digest, save_json
 from ..config import GainMultiResolutionConfig
 from .softplus import GRIDS, WINDOW_SIZE, STEP_SIZE
+from .inference import starts
 from .tsad import TSB_METRICS, inventory, backend, summarize
 
 
@@ -60,7 +61,7 @@ def _verify(scores, counts, rows):
         raise ValueError("Expected finite FP64 scores and positive native counts at every retained row")
 
 
-def _predict_one(predictor, identity, path, split, output):
+def _predict_one(predictor, identity, path, split, output, checkpoint):
     x, rows = _inputs(path)
     descriptor = dict(identity, split=split, file=path.name, source_sha256=digest(path),
                       retained_sha256=_id_hash(rows))
@@ -70,12 +71,23 @@ def _predict_one(predictor, identity, path, split, output):
         cached = json.loads(meta.read_text(encoding="utf8"))
         if cached.get("identity") == descriptor and cached.get("scores_sha256") == digest(result):
             return cached
-    device = predictor.device
+    device = torch.device(identity["device"])
     if device.type == "cuda":
         torch.cuda.synchronize(device)
         torch.cuda.reset_peak_memory_stats(device)
     start = time.perf_counter()
-    scores, counts = predictor.outer_scores(x, identity["grid"])
+    if predictor is None:
+        from .mr_trace import score
+        scores = score(x, device=str(device), checkpoint=checkpoint)
+        # Input rows are all finite. Count real windows only, including the
+        # right-aligned final window but not any duplicate GPU padding.
+        delta = np.zeros(len(x) + 1, dtype=np.int32)
+        for first in starts(len(x), WINDOW_SIZE, STEP_SIZE):
+            delta[first] += 1
+            delta[min(first + WINDOW_SIZE, len(x))] -= 1
+        counts = delta[:-1].cumsum(dtype=np.int32)
+    else:
+        scores, counts = predictor.outer_scores(x, identity["grid"])
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     seconds = time.perf_counter() - start
@@ -93,24 +105,36 @@ def run_grid(args, predictor, grid):
         raise ValueError("The TSB-AD external-grid protocol fixes width=2048, stride=512")
     splits = ["U", "M"] if args.split == "both" else [args.split or "M"]
     jobs = [(s, p) for s in splits for p in inventory(args.data, s, False)]
-    config = predictor.model.config
-    device = predictor.device
-    identity = dict(predictor=config.architecture_id, checkpoint_sha256=digest(args.checkpoint),
-                    model_config=asdict(config), tsad_only=predictor.tsad_only,
-                    precision=predictor.precision, device=str(device),
+    checkpoint_sha = digest(args.checkpoint)
+    if predictor is None:
+        from ._mr_trace_weights import SHA256
+        if checkpoint_sha != SHA256:
+            raise ValueError("Expected the verified MR-TRACE 19k checkpoint")
+        config = GainMultiResolutionConfig()
+        device = torch.device(args.device)
+        bf16 = device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8
+        precision = "bf16-matmul-fp32-state" if bf16 else "fp32"
+    else:
+        config = predictor.model.config
+        device = predictor.device
+        precision = predictor.precision
+    identity = dict(predictor=config.architecture_id, checkpoint_sha256=checkpoint_sha,
+                    model_config=asdict(config), tsad_only=predictor is None or predictor.tsad_only,
+                    precision=precision, device=str(device),
                     hardware=torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
                     torch=str(torch.__version__), numpy=np.__version__, pandas=pd.__version__,
                     metric_commit=TSB_REV, metric_engine="official", code_sha256=_code_hash(),
                     protocol="tsb", protocol_version="tsb-ad-m-mean-softplus-mr-logit-v1",
-                    grid=grid, outer_scales=list(GRIDS[grid]), internal_scales=[1, 8, 32] if predictor.is_mr else [1],
+                    grid=grid, outer_scales=list(GRIDS[grid]), internal_scales=[1, 8, 32] if predictor is None or predictor.is_mr else [1],
                     width=WINDOW_SIZE, stride=STEP_SIZE, normalization="window-median-iqr-linear-clip30",
                     aggregation="mean-overlap-logits/center-interpolation/softplus/mean-grids",
                     input="all-retained-feature-rows-no-prefix", period="csv-precision-first-channel-rank1")
     if isinstance(config, GainMultiResolutionConfig):
         if grid != "six":
             raise ValueError("MR-TRACE(ZS) requires six external grids")
-        identity.update(protocol_version="mr-trace-zs-v1", model_name="MR-TRACE(ZS)",
-                        aggregation="mean-window-logits/12d-max/within-series-pooling")
+        identity.update(protocol_version="mr-trace-zs-v2", model_name="MR-TRACE(ZS)",
+                        inference_path="released-tsad" if predictor is None else "project-model",
+                        aggregation="calibrated-six-grid/guard8_768_lin")
     # Use canonical JSON types in memory too, including configs with tuples.
     identity = json.loads(json.dumps(identity, allow_nan=False))
     out = args.output
@@ -118,7 +142,7 @@ def run_grid(args, predictor, grid):
     save_json(out/"prediction-manifest.json", manifest)
     receipts = []
     for i, (split, path) in enumerate(jobs, 1):
-        receipt = _predict_one(predictor, identity, path, split, out)
+        receipt = _predict_one(predictor, identity, path, split, out, args.checkpoint)
         receipts.append(receipt)
         print(f"[{i}/{len(jobs)}] {split}/{path.name} n={receipt['n']} "
               f"seconds={receipt['seconds']:.3f}", flush=True)

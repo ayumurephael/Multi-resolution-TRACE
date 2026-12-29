@@ -1,6 +1,6 @@
 # MR-TRACE(ZS) 评测与导出
 
-模型使用合成数据预训练。TSB-AD-M 按完整文件评测，事件定位和 TimeRCD 各有独立接口。每份权重和每种协议请用独立输出目录。下文命令从本仓库根目录执行。
+模型使用合成数据预训练。TSB-AD-U 和 TSB-AD-M 按完整文件评测，事件定位和 TimeRCD 各有独立接口。每份权重和每种协议请用独立输出目录。下文命令从本仓库根目录执行。
 
 ## 1　导出与严格加载
 
@@ -31,51 +31,33 @@ x = np.load("observations.npy", allow_pickle=False)
 scores, native_counts = model.outer_scores(x, grid="six")
 ```
 
-## 2　MR-TRACE(ZS) 的 TSB-AD-M 评测
+## 2　MR-TRACE(ZS) 的 TSB-AD 评测
 
-### 2.1　提交结果
+下表使用冻结的 19k 权重。逐文件计算九项指标，在各组内等权平均。完整分数来自已有六路 logit 的重放，另用官方 U、M 脚本抽查原始输入到指标的完整路径。
 
-MR-TRACE(ZS) 使用第 19,000 步的冻结权重，在 TSB-AD-M 的 **180 条评测序列**上取得 **55.7912% VUS-PR**。各项指标先逐文件计算，再对所有文件等权求均值。两列数值分别由未舍入的均值计算。
-
-| 指标 | 文件均值（0–1） | 文件均值（%） |
+| 指标 ↑ | TSB-AD-U · 350 | TSB-AD-M · 180 |
 |:--|--:|--:|
-| VUS-PR ↑ | **0.557912** | **55.7912%** |
-| VUS-ROC ↑ | 0.884881 | 88.4881% |
-| AUC-PR ↑ | 0.534383 | 53.4383% |
-| AUC-ROC ↑ | 0.874146 | 87.4146% |
-| Standard-F1 ↑ | 0.568170 | 56.8170% |
-| PA-F1 ↑ | 0.730998 | 73.0998% |
-| Event-based-F1 ↑ | 0.652042 | 65.2042% |
-| R-based-F1 ↑ | 0.543618 | 54.3618% |
-| Affiliation-F ↑ | 0.881644 | 88.1644% |
+| VUS-PR | **58.0537%** | **59.8487%** |
+| VUS-ROC | 91.2765% | 91.8185% |
+| AUC-PR | 52.4026% | 56.9420% |
+| AUC-ROC | 88.7901% | 90.0529% |
+| Standard-F1 | 55.0839% | 60.3929% |
+| PA-F1 | 74.5610% | 79.6220% |
+| Event-based-F1 | 66.1753% | 70.8824% |
+| R-based-F1 | 51.7670% | 54.7347% |
+| Affiliation-F | 90.6259% | 90.3621% |
 
-[逐文件指标 CSV](https://github.com/ayumurephael/TSB-AD/blob/2f1dde402ded4b2e8ca77703b7bd53e97c9bf102/benchmark_exp/leaderboard_results/Multi_MR-TRACE%28ZS%29.csv) · [官方评测入口](https://github.com/ayumurephael/TSB-AD/blob/2f1dde402ded4b2e8ca77703b7bd53e97c9bf102/benchmark_exp/Run_Detector_M.py) · [TSB-AD PR #108 与复现命令](https://github.com/thedatumorg/TSB-AD/pull/108)
+[TSB-AD-U · 350 CSV rows](https://github.com/ayumurephael/TSB-AD/blob/5ede87ac45a10b3154580a6158f57c2c0774aa3d/benchmark_exp/leaderboard_results/Uni_MR-TRACE%28ZS%29.csv) · [TSB-AD-M · 180 CSV rows](https://github.com/ayumurephael/TSB-AD/blob/5ede87ac45a10b3154580a6158f57c2c0774aa3d/benchmark_exp/leaderboard_results/Multi_MR-TRACE%28ZS%29.csv) · [PR #108](https://github.com/TheDatumOrg/TSB-AD/pull/108) · [推理速度与参数](docs/speed/README.md)
 
-### 2.2　本仓库的评测流程
-
-从 [Hugging Face](https://huggingface.co/ayumurephael/MR-TRACE-19k) 下载 `MR-TRACE-19k.pt`，放在 `models/` 下。加载器校验文件的 SHA-256 并严格加载 379 个张量。权重包含重建头，共 33,161,345 个参数。移除重建头后，联合推理保留 32,635,264 个参数，检测路径使用 23,176,951 个参数。
+从 [Hugging Face](https://huggingface.co/ayumurephael/MR-TRACE-19k) 下载 `MR-TRACE-19k.pt` 到 `models/`，使用新目录存放结果。单变量和多变量检测分别使用 11,773,360 和 23,176,951 个参数。
 
 ```bash
 python -m pip install -e '.[benchmarks]'
-python -m shifted_attention.evaluation prepare --data benchmarks --assets tsb-m
-python -m shifted_attention.evaluation tsb --checkpoint models/MR-TRACE-19k.pt --data benchmarks --split M --output results/mr-trace-zs
+python -m shifted_attention.evaluation prepare --data benchmarks --assets tsad metrics
+python -m shifted_attention.evaluation tsb --checkpoint models/MR-TRACE-19k.pt --data benchmarks --split both --output results/mr-trace-zs-v2
 ```
 
-1. 读取官方 Eva 清单中的 180 个多变量文件，去除缺失观测行并记录原始行号。评分接口接收特征矩阵。
-2. 分别按 1、2、4、8、16、32 点从原始序列独立计算块均值。每个视图使用 2,048 点窗口和 512 点步长。不足一窗时使用实际长度，末端未对齐时追加一个右对齐窗口。
-3. 每窗逐通道减去中位数，再除以 `max(IQR/1.349, 0.001)`。IQR 小于 0.001 时除数取 1。将结果裁剪至 ±30，送入同一组网络权重。网络内部融合三个分辨率的特征，使用一个细尺度检测头。
-4. 在每个视图内，对覆盖同一位置的窗口 logit 取均值。将各视图对齐到原始时间轴后，调用[逐点评分函数](shifted_attention/evaluation/_mr_trace_grid.py)输出长度与输入行数相同的 FP64 向量。
-5. 全部预测完成后，独立的 CPU 进程读取标签。它以 CSV 原始精度读取第一通道，调用 `find_length_rank(..., rank=1)` 确定周期，然后使用 [TSB-AD 指标实现](https://github.com/TheDatumOrg/TSB-AD/tree/303dffbfc11612995b17b06633f8c9d0ea0e38e5) 的 `get_metrics` 计算九项指标。
-6. 在 `summary.json` 中查看 `file_macro_percent.M` 的百分数和 `split_series_weighted.M.metrics` 的 0–1 均值。每项指标的文件分母都应为 180。
-
-也可以分两步执行，预测完成后即可释放 GPU。
-
-```bash
-python -m shifted_attention.evaluation tsb --checkpoint models/MR-TRACE-19k.pt --data benchmarks --split M --output results/mr-trace-zs --predict-only
-python -m shifted_attention.evaluation score-tsb --data benchmarks --output results/mr-trace-zs
-```
-
-输出目录中的 `prediction-manifest.json` 记录协议 `mr-trace-zs-v1`、代码和文件哈希、权重哈希、内外倍率、指标版本及运行环境。每份 `.npz` 保存逐点分数 `score`、原生视图命中数 `valid_windows` 和原始行号 `source_rows`。逐文件 `.prediction.json` 记录推理耗时与显存，评分后的同名 `.json` 保存指标。再次运行时，程序核对预测配置、输入和输出校验和，匹配的文件可以复用。
+换用 `--split U` 或 `--split M` 可单独评测。预测与评分也能分开执行，先在最后一条命令追加 `--predict-only`，再运行 `python -m shifted_attention.evaluation score-tsb --data benchmarks --output results/mr-trace-zs-v2`。检查 `prediction-manifest.json` 中的 `mr-trace-zs-v2` 标识和 `summary.json` 的 `file_macro_percent`，U 和 M 应分别有 350 和 180 条结果。
 
 ## 3　TimeRCD 与历史评测
 
@@ -94,6 +76,8 @@ python -m shifted_attention.evaluation rca --checkpoint models/joint.pt --data b
 python -m shifted_attention.evaluation rca --checkpoint models/joint.pt --data benchmarks --ledger benchmarks/rca/msds-direct-service-logs.json --output results/selected/msds-services
 ```
 
+已知事件的局部排名可在 `rca` 命令中指定 `--root-readout local-4x8`，需使用联合权重、至少两个通道、事件前历史且各时块有有效观测。此模式返回排名分数，不能同时传入 `--threshold`。默认 `--root-readout full` 保留完整事件读出。
+
 事件定位按登记的正常参考段归一化，未给定时取事件前最多 512 行。事件内按 512 / 128 切窗，运行内部三分支和细尺度三轮 ACER-GRU，对每通道取有效窗内最大 sigmoid 根因概率。多根因同时允许。给出逐事件证据与 Hit@1、MRR、AP、Recall@k、AC@k 等排名指标。MSDS 的度量代理与直接注入服务分别按各自真值计算。
 
-如另外传入 `--threshold`，使用冻结的合成校准概率阈值进行告警及匹配后定位。该路径使用事件协议的单外网格概率，不对 TSB-AD 六尺度的正证据施加概率阈值。SWaT 或 WADI.A2 仍需授权数据和同一发行版的直接目标事件表。用 `python -m shifted_attention.evaluation industrial --spec release-spec.json --data benchmarks` 导入，再对输出的 ledger 运行相同的 `rca` 命令。具体字段和约束见 [导入器](shifted_attention/evaluation/adapters.py) 与 [事件评分](shifted_attention/evaluation/rca.py)。
+如另外传入 `--threshold`，使用冻结的合成校准概率阈值进行告警及匹配后定位。该路径使用事件协议的单外网格概率，不对 TSB-AD 的连续分数施加概率阈值。SWaT 或 WADI.A2 仍需授权数据和同一发行版的直接目标事件表。用 `python -m shifted_attention.evaluation industrial --spec release-spec.json --data benchmarks` 导入，再对输出的 ledger 运行相同的 `rca` 命令。具体字段和约束见 [导入器](shifted_attention/evaluation/adapters.py) 与 [事件评分](shifted_attention/evaluation/rca.py)。

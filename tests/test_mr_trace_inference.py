@@ -39,7 +39,7 @@ def test_end_to_end_grid_order(n):
     engine._view_logits = observe
     z, coverage = engine.score_with_coverage(x)
     assert not queue
-    np.testing.assert_array_equal(z, fuse(raw, len(x)))
+    np.testing.assert_array_equal(z, fuse(raw, x))
     np.testing.assert_array_equal(coverage, np.ones(len(x)))
 
 
@@ -78,8 +78,46 @@ def test_cache_records_zero_shot_protocol(tmp_path, monkeypatch):
         record = json.loads((args.output/"prediction-manifest.json").read_bytes())
         assert record["complete"]
         assert record["identity"]["model_name"] == "MR-TRACE(ZS)"
-        assert record["identity"]["protocol_version"] == "mr-trace-zs-v1"
+        assert record["identity"]["protocol_version"] == "mr-trace-zs-v2"
         assert record["identity"]["outer_scales"] == list(SCALES)
     assert calls == ["six"]
     with pytest.raises(ValueError, match="six external grids"):
         tsb_grid.run_grid(args, predictor, "native")
+
+
+def test_release_cli_selects_detector_without_loading_joint_model(tmp_path, monkeypatch):
+    from shifted_attention.evaluation import _mr_trace_weights, tsad
+    from shifted_attention.evaluation.assets import digest
+
+    path = tmp_path / "input.csv"
+    x = np.arange(2449, dtype="float32")
+    pd.DataFrame({"sensor": x, "Label": np.zeros(len(x))}).to_csv(path, index=False)
+    checkpoint = tmp_path / "fixture.pt"
+    checkpoint.write_bytes(b"test-only")
+    monkeypatch.setattr(_mr_trace_weights, "SHA256", digest(checkpoint))
+    monkeypatch.setattr(tsb_grid, "inventory", lambda *args: [path])
+    calls = []
+
+    def detect(signal, *, device, checkpoint):
+        calls.append(device)
+        np.testing.assert_array_equal(signal, x[:, None])
+        return x.astype(np.float64)
+
+    def no_joint(*args, **kwargs):
+        pytest.fail("TSAD should not instantiate the joint Predictor for release weights")
+
+    monkeypatch.setattr(tsad, "Predictor", no_joint)
+    monkeypatch.setattr(mr_trace, "score", detect)
+    args = SimpleNamespace(data=tmp_path, output=tmp_path/"out", width=None, stride=None,
+                           device="cpu", action="tsb", predictor="srsa", outer_grid="auto",
+                           split="U", checkpoint=checkpoint, predict_only=True)
+    tsad.run(args)
+    tsad.run(args)
+    assert calls == ["cpu"]
+    record = json.loads((args.output / "prediction-manifest.json").read_bytes())
+    assert record["identity"]["inference_path"] == "released-tsad"
+    with np.load(args.output / "U/input.npz") as cached:
+        np.testing.assert_array_equal(cached["score"], x)
+        counts = np.ones(len(x), dtype=int)
+        counts[len(x)-2048:2048] += 1
+        np.testing.assert_array_equal(cached["valid_windows"], counts)

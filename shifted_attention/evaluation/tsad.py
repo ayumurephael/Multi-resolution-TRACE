@@ -120,11 +120,15 @@ def run(args):
     if not paper:
         grid = getattr(args, "outer_grid", "auto")
         if predictor_name in ("srsa", "shifted"):
+            from ._mr_trace_weights import SHA256
+            from .tsb_grid import run_grid
+            if grid in ("auto", "six") and digest(args.checkpoint) == SHA256:
+                # Avoid constructing a second full training model on the device.
+                return run_grid(args, None, "six")
             predictor = Predictor(args.checkpoint, args.device)
             if grid == "auto":
                 grid = "six" if predictor.is_trace else "legacy"
             if grid != "legacy":
-                from .tsb_grid import run_grid
                 return run_grid(args, predictor, grid)
             if predictor.is_mr:
                 raise ValueError("Multi-resolution TRACE does not support the legacy grid. Use --outer-grid six.")

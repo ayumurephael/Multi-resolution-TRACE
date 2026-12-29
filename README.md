@@ -2,31 +2,45 @@
 
 [Model card](https://huggingface.co/ayumurephael/MR-TRACE-19k) · [19k checkpoint](https://github.com/ayumurephael/Multi-resolution-TRACE/releases/tag/mr-trace-19k) · [TSB-AD submission](https://github.com/thedatumorg/TSB-AD/pull/108) · [评测与复现](BENCHMARKS.md)
 
-MR-TRACE(ZS) is a zero-shot detector for multivariate time series. It uses frozen weights and requires no fine-tuning on the target dataset. It combines three temporal resolutions, cross-channel attention and a fine-resolution decoder to produce one anomaly score per timestamp. A recurrent reader also ranks candidate root causes.
+MR-TRACE(ZS) detects anomalies in univariate and multivariate time series with a frozen 19,000-step checkpoint pretrained on synthetic data. The same checkpoint supports event-level root cause ranking and contains 33,161,345 parameters in total.
 
-The step 19,000 checkpoint contains **33,161,345 parameters** including the reconstruction head. The anomaly detection path uses **23,176,951 parameters**.
+## TSB-AD results
 
-## TSB-AD-M
+MR-TRACE(ZS) achieved **58.0537%** VUS-PR on TSB-AD-U and **59.8487%** on TSB-AD-M. Each file has equal weight within its split. Higher values are better for all nine metrics.
 
-MR-TRACE(ZS) achieved **55.7912% VUS-PR** on the **180 multivariate evaluation series**. Each row reports the mean over files. Higher values are better for all nine metrics.
-
-| Metric | Mean (0–1) | Mean (%) |
+| Metric ↑ | TSB-AD-U · 350 | TSB-AD-M · 180 |
 |:--|--:|--:|
-| VUS-PR ↑ | **0.557912** | **55.7912%** |
-| VUS-ROC ↑ | 0.884881 | 88.4881% |
-| AUC-PR ↑ | 0.534383 | 53.4383% |
-| AUC-ROC ↑ | 0.874146 | 87.4146% |
-| Standard-F1 ↑ | 0.568170 | 56.8170% |
-| PA-F1 ↑ | 0.730998 | 73.0998% |
-| Event-based-F1 ↑ | 0.652042 | 65.2042% |
-| R-based-F1 ↑ | 0.543618 | 54.3618% |
-| Affiliation-F ↑ | 0.881644 | 88.1644% |
+| VUS-PR | **58.0537%** | **59.8487%** |
+| VUS-ROC | 91.2765% | 91.8185% |
+| AUC-PR | 52.4026% | 56.9420% |
+| AUC-ROC | 88.7901% | 90.0529% |
+| Standard-F1 | 55.0839% | 60.3929% |
+| PA-F1 | 74.5610% | 79.6220% |
+| Event-based-F1 | 66.1753% | 70.8824% |
+| R-based-F1 | 51.7670% | 54.7347% |
+| Affiliation-F | 90.6259% | 90.3621% |
 
-[Per-file results (CSV)](https://github.com/ayumurephael/TSB-AD/blob/2f1dde402ded4b2e8ca77703b7bd53e97c9bf102/benchmark_exp/leaderboard_results/Multi_MR-TRACE%28ZS%29.csv) · [Benchmark runner](https://github.com/ayumurephael/TSB-AD/blob/2f1dde402ded4b2e8ca77703b7bd53e97c9bf102/benchmark_exp/Run_Detector_M.py) · [Reproduction command](https://github.com/thedatumorg/TSB-AD/pull/108)
+[TSB-AD-U · 350 CSV rows](https://github.com/ayumurephael/TSB-AD/blob/5ede87ac45a10b3154580a6158f57c2c0774aa3d/benchmark_exp/leaderboard_results/Uni_MR-TRACE%28ZS%29.csv) · [TSB-AD-M · 180 CSV rows](https://github.com/ayumurephael/TSB-AD/blob/5ede87ac45a10b3154580a6158f57c2c0774aa3d/benchmark_exp/leaderboard_results/Multi_MR-TRACE%28ZS%29.csv)
+
+The results use a replay of the frozen 19k logits with the submitted scoring pipeline. The official U and M runners were checked on individual series. Device and precision differences can slightly change scores.
+
+## Detector size and inference latency
+
+Times are median seconds per input over three timed runs after warm-up on one shared NVIDIA H100 PCIe. U has one channel and M has 19. Columns give sequence lengths in samples. Counts cover the anomaly detection path.
+
+| Detector | U params | M params | U 2,048 ↓ | U 8,192 ↓ | M 2,048 ↓ | M 8,192 ↓ |
+|:--|--:|--:|--:|--:|--:|--:|
+| MR-TRACE(ZS) | 11,773,360 | 23,176,951 | 0.2777 | 0.4634 | 1.1724 | 5.5320 |
+| SRSA | 22,413,505 | 22,413,505 | 0.1514 | 0.3965 | 0.4619 | 4.6179 |
+| Time-RCD | 35,742,594 | 35,742,722 | 0.0154 | 0.0156 | 0.0659 | 0.6956 |
+
+The univariate MR-TRACE detector uses **49.20% fewer parameters** than the multivariate detector. Time-RCD and SRSA were faster in all four timing tests. These are measurements on two development series. Full-split latencies can differ.
+
+[Timing records, reproduction and additional leaderboard baselines](docs/speed/README.md)
 
 ## Run inference
 
-Install this branch with `python -m pip install -e .`. Pass a finite array with shape `[time, channels]`. The detector uses a CUDA device when available and otherwise runs on CPU.
+Install this branch with `python -m pip install -e .`. Pass a finite `[time]` or `[time, channels]` array. The detector uses a CUDA device when available and otherwise runs on CPU.
 
 ```python
 import numpy as np
@@ -37,7 +51,7 @@ scores = score(x)
 assert scores.shape == (len(x),)
 ```
 
-Higher scores indicate stronger anomaly evidence. The detector builds six temporal views of the recording and runs the same network on overlapping windows of each view. It maps the window outputs back to the input timestamps and combines them into a single float64 vector.
+The output contains one finite score per timestamp. Higher scores indicate stronger anomaly evidence.
 
 The first call downloads and verifies [MR-TRACE-19k.pt](https://huggingface.co/ayumurephael/MR-TRACE-19k/resolve/cff2bb61be856053e5ef4a25f643ea2dd8b5c0e8/MR-TRACE-19k.pt). To reuse local weights, pass `score(x, checkpoint="models/MR-TRACE-19k.pt")` or set `MR_TRACE_WEIGHTS`. The expected SHA-256 is `85345840f028b3f69b71c7d76c20a6371bf96e2a52eed863c62e785046783324`.
 
@@ -84,7 +98,6 @@ A joint offline anomaly detector and root-variable ranker built on [TRACE](https
 - The shared 32-to-256 corrected projection reads eight values, eight observation bits, eight row bits and eight statistics from the normalized native support. Each sensor contributes mean, population standard deviation, minimum, maximum, mean absolute first and second differences, median and IQR. Gaps break differences. Tail blocks retain real samples.
 - Within a window, native and learned 8x and 32x views share eight SRSA layers. Two progressive fusion stages align each sensor separately. The temporal and relational streams use separate source distributions.
 - Three independent point heads receive enhanced features. Their aligned logits yield mean Softplus evidence and one equivalent logit. The fine branch also conditions three rounds of ACER-GRU. Each root has a binary target. Reconstruction uses only masked native tokens.
-- For TSB-AD-M, six fixed views of the entire input precede windowing. Every 2048/512 window runs the full model. Merge equivalent logits before interpolation and outer Softplus averaging.
 
 ## CPU example
 

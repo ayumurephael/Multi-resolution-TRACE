@@ -26,23 +26,29 @@ The results use a replay of the frozen 19k logits with the submitted scoring pip
 
 ## TimeRCD Table 1
 
-On the separate TimeRCD suffix evaluation, MR-TRACE(ZS) achieved **48.68%** univariate and **47.23%** multivariate VUS-PR when averaging datasets equally. The corresponding means computed from the published TimeRCD rows are 50.55% and 25.99%. Six univariate suffixes had no positive examples and were excluded from the metric averages.
+The [17-method comparison](docs/timercd/README.md) includes all of TimeRCD Table 1, Opus 4.8 Loop and MR-TRACE(ZS). Results use four metrics and 16 sources. Download the [interactive table](docs/timercd/TimeRCD-Table1.html) or view the [one-page PDF](docs/timercd/TimeRCD-Table1.pdf).
 
-[Four metrics across 16 datasets, file counts and reproduction](docs/timercd/README.md)
+| Dataset macro average | MR-TRACE(ZS) VUS-PR ↑ | Time-RCD, published ↑ | Opus 4.8 Loop, published ↑ |
+|:--|--:|--:|--:|
+| Univariate | 48.68% | 50.55% | 53.85% |
+| Multivariate | 47.23% | 25.99% | 35.16% |
+
+A [paired protocol audit](docs/timercd/paired/README.md) separates file selection, inference context, period estimation and averaging. On full recordings shared by both univariate lists (198 files), MR-TRACE trailed the Time-RCD rerun by 0.27 percentage points. On the other 152 TSB-AD-U files it led by 21.04 points. These reruns use the TSB-AD Time-RCD adapter. The table above cites the original paper values.
 
 ## Detector size and inference latency
 
-Times are median seconds per input over three timed runs after warm-up on one shared NVIDIA H100 PCIe. U has one channel and M has 19. Columns give sequence lengths in samples. Counts cover the anomaly detection path.
+The optimized 19k detector uses 11,773,360 parameters on U and 23,176,951 on M. The single-channel detector is 49.20% smaller. Measurements below use identical inputs on a shared H100 PCIe. Medians reflect three timed calls after warm-up and graph preparation. The two lengths use the same input series within each split.
 
-| Detector | U params | M params | U 2,048 ↓ | U 8,192 ↓ | M 2,048 ↓ | M 8,192 ↓ |
-|:--|--:|--:|--:|--:|--:|--:|
-| MR-TRACE(ZS) | 11,773,360 | 23,176,951 | 0.2777 | 0.4634 | 1.1724 | 5.5320 |
-| SRSA | 22,413,505 | 22,413,505 | 0.1514 | 0.3965 | 0.4619 | 4.6179 |
-| Time-RCD | 35,742,594 | 35,742,722 | 0.0154 | 0.0156 | 0.0659 | 0.6956 |
+| Input | Previous (s) ↓ | Optimized (s) ↓ | Speedup ↑ |
+|:--|--:|--:|--:|
+| U · 2,048 × 1 | 0.4209 | 0.1572 | 2.68× |
+| U · 8,192 × 1 | 0.8147 | 0.2828 | 2.88× |
+| M · 2,048 × 19 | 1.8050 | 0.5644 | 3.20× |
+| M · 8,192 × 19 | 9.3003 | 3.5236 | 2.64× |
 
-The univariate MR-TRACE detector uses **49.20% fewer parameters** than the multivariate detector. Time-RCD and SRSA were faster in all four timing tests. These are measurements on two development series. Full-split latencies can differ.
+On 16 full recordings of varying lengths, total runtime including first calls fell from **66.90 s to 45.28 s** (1.48×). Two files took longer. Predictions matched point for point on all 16. A separate [530-file readout replay](docs/speed/support/README.md) preserved U and M VUS-PR to four decimal places in percent.
 
-[Timing records, reproduction and additional leaderboard baselines](docs/speed/README.md)
+[Compare 60 leaderboard methods](docs/speed/README.md) · [Interactive timing table](docs/speed/index.html) · [Raw measurements](docs/speed/measurements.csv) · [Paired reproduction](docs/speed/paired/README.md)
 
 ## Run inference
 

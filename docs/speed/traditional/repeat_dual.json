@@ -1,0 +1,12 @@
+{
+  "method": "DualRefKNN",
+  "task": "M",
+  "n": 8192,
+  "repeats": 12,
+  "unique": [
+    "76f17f4589d0f3c29dc1e1c6b814117f6b2bcb0dab45925055117201bc0d87e5",
+    "da4d11c021de2f4434aab687dd36b65613bff329167c9b13dff2e1bd74e6b415"
+  ],
+  "max_abs": 0.0001180908864243102,
+  "max_amplitude": 5.804921898981835
+}

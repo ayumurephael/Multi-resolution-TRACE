@@ -1,6 +1,8 @@
 """Frozen MR-TRACE(ZS) 19k for univariate and multivariate anomaly detection."""
-from functools import lru_cache
 import os
+import threading
+from collections import OrderedDict
+from functools import lru_cache
 
 import numpy as np
 import torch
@@ -10,12 +12,92 @@ from ._mr_trace_support import RATES, calibrate, support_scores
 from ._mr_trace_weights import load_weights
 
 
+class _Executions:
+    """Bounded shape-specific programs for one immutable detector, never score caches."""
+    def __init__(self):
+        self.graphs = OrderedDict()
+        self.seen = OrderedDict()
+        self.disabled = OrderedDict()
+        self.stream = None
+        self.lock = threading.RLock()
+        self.limit = 12
+        self.budget = 3 * (1 << 30)
+
+    def discard(self, shape):
+        self.graphs.pop(shape, None)
+        self.disabled[shape] = True
+        if len(self.disabled) > 96:
+            self.disabled.popitem(last=False)
+
+    def _reserve(self, size):
+        while self.graphs and (len(self.graphs) >= self.limit or
+                               sum(item[3] for item in self.graphs.values()) + size > self.budget):
+            self.graphs.popitem(last=False)
+
+    def forward(self, reader, x, requested):
+        shape = tuple(x.shape)
+        # Preserve the first call for a new short geometry as an eager reference.
+        # Long recordings benefit from capture on the first batch.
+        if shape in self.graphs:
+            self.graphs.move_to_end(shape)
+            graph, static, result, _ = self.graphs[shape]
+            static.copy_(x)
+            graph.replay()
+            return result.float().cpu().numpy()
+        if shape in self.disabled or (not requested and shape not in self.seen):
+            self.seen[shape] = True
+            if len(self.seen) > 96:
+                self.seen.popitem(last=False)
+            return reader._call(x.to(reader.device)).float().cpu().numpy()
+        with torch.cuda.device(reader.device):
+            # Warm up and capture on a side stream. Verify the replay on
+            # the same input. The output has to reach the host before reuse.
+            self._reserve(0)
+            before = torch.cuda.memory_reserved()
+            static = x.to(reader.device)
+            if self.stream is None:
+                self.stream = torch.cuda.Stream()
+            stream = self.stream
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                eager = reader._call(static)
+            torch.cuda.current_stream().wait_stream(stream)
+            if torch.cuda.mem_get_info()[0] < 4 * (1 << 30):
+                return eager.float().cpu().numpy()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.stream(stream):
+                graph.capture_begin(capture_error_mode="thread_local")
+                try:
+                    result = reader._call(static)
+                finally:
+                    graph.capture_end()
+            graph.replay()
+            if not torch.equal(eager, result):
+                self.discard(shape)
+                return eager.float().cpu().numpy()
+            size = max(1, torch.cuda.memory_reserved() - before)
+            self._reserve(size)
+            if size <= self.budget:
+                self.graphs[shape] = graph, static, result, size
+            else:
+                self.discard(shape)
+            return result.float().cpu().numpy()
+
+
 class _Reader:
     def __init__(self, device, checkpoint, univariate):
         self.device = torch.device(device)
         self.model = build_model(load_weights(checkpoint), univariate=univariate).to(self.device)
         self.bf16 = self.device.type == "cuda" and torch.cuda.get_device_capability(self.device)[0] >= 8
-        self.graph = None
+        self.plans = _Executions()
+        # StateLinear multiplies in BF16 already. Cache exactly that operand
+        # on Hopper. Bias, residual, routing and normalization remain FP32.
+        self.hopper = self.bf16 and torch.cuda.get_device_capability(self.device)[0] == 9
+        if self.hopper:
+            for layer in self.model.modules():
+                if isinstance(layer, torch.nn.Linear):
+                    layer.weight = torch.nn.Parameter(
+                        layer.weight.to(torch.bfloat16), requires_grad=False)
 
     def _call(self, tensor):
         with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.bf16, cache_enabled=False):
@@ -23,29 +105,14 @@ class _Reader:
 
     def _predict(self, batch, capture):
         x = torch.from_numpy(batch)
-        if not capture:
+        if not self.bf16 or (not self.hopper and not capture):
             return self._call(x.to(self.device)).float().cpu().numpy()
-        # A single shape is retained. Replay only when its first output matches eager.
-        with torch.cuda.device(self.device):
-            if self.graph is None or self.input.shape != x.shape:
-                self.graph = None
-                self.input = x.to(self.device)
-                stream = torch.cuda.Stream()
-                stream.wait_stream(torch.cuda.current_stream())
-                with torch.cuda.stream(stream):
-                    reference = self._call(self.input)
-                torch.cuda.current_stream().wait_stream(stream)
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
-                    self.output = self._call(self.input)
-                graph.replay()
-                if not torch.equal(reference, self.output):
-                    raise ArithmeticError("CUDA graph parity check failed")
-                self.graph = graph
-            else:
-                self.input.copy_(x)
-                self.graph.replay()
-            return self.output.float().cpu().numpy().copy()
+        with self.plans.lock, torch.cuda.device(self.device):
+            try:
+                return self.plans.forward(self, x, capture)
+            except (RuntimeError, ArithmeticError):
+                self.plans.discard(tuple(x.shape))
+                return self._call(x.to(self.device)).float().cpu().numpy()
 
     def view(self, x):
         n, channels = x.shape
@@ -58,20 +125,23 @@ class _Reader:
         total = np.zeros(n, dtype=np.float64)
         count = np.zeros(n, dtype=np.int32)
         i = 0
+        single = None
         while i < len(starts):
             indices = starts[i:i+batch]
             windows = [x[j:j+size] for j in indices]
             pack = normalize_windows(np.stack(windows + [windows[-1]] * (batch - len(indices))))
             try:
-                z = self._predict(pack, graph)
+                # A retry only changes batch geometry. Its first window and
+                # normalization remain identical until i advances.
+                z = single if i == 0 and batch == 1 and single is not None else self._predict(pack, graph)
                 if i == 0 and batch > 1:
-                    single = self._predict(pack[:1], False)
+                    if single is None:
+                        single = self._predict(pack[:1], False)
                     if np.max(np.abs(single[0] - z[0])) > 1e-6:
                         batch //= 2
                         continue
             except (RuntimeError, ArithmeticError) as error:
                 if graph:
-                    self.graph = None
                     graph = False
                     continue
                 if not isinstance(error, torch.cuda.OutOfMemoryError) or batch == 1:

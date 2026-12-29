@@ -1,0 +1,157 @@
+view,metric,method,U_1st,U_2nd,U_3rd,M_1st,M_2nd,M_3rd,Total_1st,Total_2nd,Total_3rd
+all,Affiliation-F,MR-TRACE(ZS),1,1,4,1,0,1,2,1,5
+all,Affiliation-F,Opus 4.8 Loop,3,2,2,1,2,2,4,4,4
+all,Affiliation-F,TimeRCD,2,4,1,1,1,0,3,5,1
+all,Affiliation-F,TranAD,0,0,0,1,0,0,1,0,0
+all,Affiliation-F,USAD,0,0,0,0,0,0,0,0,0
+all,Affiliation-F,OmniAnomaly,0,0,2,0,1,0,0,1,2
+all,Affiliation-F,LOF,0,0,0,0,0,0,0,0,0
+all,Affiliation-F,IForest,0,0,1,1,0,0,1,0,1
+all,Affiliation-F,Sub-PCA,1,0,0,0,0,1,1,0,1
+all,Affiliation-F,DCdetector,0,0,0,0,0,0,0,0,0
+all,Affiliation-F,TFMAE,0,0,0,0,0,0,0,0,0
+all,Affiliation-F,DADA,1,1,0,0,1,0,1,2,0
+all,Affiliation-F,MOMENT,0,1,0,0,0,0,0,1,0
+all,Affiliation-F,TimesFM,0,2,0,0,0,0,0,2,0
+all,Affiliation-F,Chronos,3,0,1,0,0,0,3,0,1
+all,Affiliation-F,Time MOE,0,0,0,0,0,0,0,0,0
+all,Affiliation-F,MovingVar.,0,0,0,0,0,1,0,0,1
+all,F1-T,MR-TRACE(ZS),3,1,1,3,1,0,6,2,1
+all,F1-T,Opus 4.8 Loop,4,1,1,0,3,1,4,4,2
+all,F1-T,TimeRCD,1,4,0,1,1,0,2,5,0
+all,F1-T,TranAD,0,0,0,0,0,1,0,0,1
+all,F1-T,USAD,0,2,1,1,0,0,1,2,1
+all,F1-T,OmniAnomaly,0,1,1,0,0,2,0,1,3
+all,F1-T,LOF,0,0,0,0,0,0,0,0,0
+all,F1-T,IForest,0,0,2,0,0,0,0,0,2
+all,F1-T,Sub-PCA,1,0,0,0,0,1,1,0,1
+all,F1-T,DCdetector,0,0,0,0,0,0,0,0,0
+all,F1-T,TFMAE,0,0,0,0,0,0,0,0,0
+all,F1-T,DADA,1,0,1,0,0,0,1,0,1
+all,F1-T,MOMENT,0,0,0,0,0,0,0,0,0
+all,F1-T,TimesFM,1,0,2,0,0,0,1,0,2
+all,F1-T,Chronos,0,2,1,0,0,0,0,2,1
+all,F1-T,Time MOE,0,0,0,0,0,0,0,0,0
+all,F1-T,MovingVar.,0,0,1,0,0,0,0,0,1
+all,Standard-F1,MR-TRACE(ZS),4,0,2,4,0,0,8,0,2
+all,Standard-F1,Opus 4.8 Loop,4,3,0,0,3,0,4,6,0
+all,Standard-F1,TimeRCD,2,3,1,0,0,0,2,3,1
+all,Standard-F1,TranAD,0,0,0,0,1,0,0,1,0
+all,Standard-F1,USAD,0,2,1,1,0,0,1,2,1
+all,Standard-F1,OmniAnomaly,0,0,1,0,0,4,0,0,5
+all,Standard-F1,LOF,0,0,0,0,0,0,0,0,0
+all,Standard-F1,IForest,0,0,2,0,0,0,0,0,2
+all,Standard-F1,Sub-PCA,0,1,0,0,1,1,0,2,1
+all,Standard-F1,DCdetector,0,0,0,0,0,0,0,0,0
+all,Standard-F1,TFMAE,0,0,0,0,0,0,0,0,0
+all,Standard-F1,DADA,1,0,1,0,0,0,1,0,1
+all,Standard-F1,MOMENT,0,0,0,0,0,0,0,0,0
+all,Standard-F1,TimesFM,0,1,1,0,0,0,0,1,1
+all,Standard-F1,Chronos,0,1,1,0,0,0,0,1,1
+all,Standard-F1,Time MOE,0,0,0,0,0,0,0,0,0
+all,Standard-F1,MovingVar.,0,0,1,0,0,0,0,0,1
+all,VUS-PR,MR-TRACE(ZS),3,1,2,3,1,0,6,2,2
+all,VUS-PR,Opus 4.8 Loop,5,2,0,0,3,0,5,5,0
+all,VUS-PR,TimeRCD,2,3,1,1,0,1,3,3,2
+all,VUS-PR,TranAD,0,0,0,1,0,0,1,0,0
+all,VUS-PR,USAD,0,2,1,0,1,0,0,3,1
+all,VUS-PR,OmniAnomaly,0,0,1,0,0,2,0,0,3
+all,VUS-PR,LOF,0,0,0,0,0,0,0,0,0
+all,VUS-PR,IForest,0,0,2,0,0,0,0,0,2
+all,VUS-PR,Sub-PCA,0,1,0,0,0,2,0,1,2
+all,VUS-PR,DCdetector,0,0,0,0,0,0,0,0,0
+all,VUS-PR,TFMAE,0,0,0,0,0,0,0,0,0
+all,VUS-PR,DADA,1,0,0,0,0,0,1,0,0
+all,VUS-PR,MOMENT,0,0,1,0,0,0,0,0,1
+all,VUS-PR,TimesFM,0,2,0,0,0,0,0,2,0
+all,VUS-PR,Chronos,0,0,2,0,0,0,0,0,2
+all,VUS-PR,Time MOE,0,0,0,0,0,0,0,0,0
+all,VUS-PR,MovingVar.,0,0,1,0,0,0,0,0,1
+base,Affiliation-F,MR-TRACE(ZS),1,3,3,1,0,1,2,3,4
+base,Affiliation-F,Opus 4.8 Loop,4,4,0,1,3,1,5,7,1
+base,Affiliation-F,TimeRCD,4,3,2,1,1,0,5,4,2
+base,Affiliation-F,TranAD,0,0,0,1,0,1,1,0,1
+base,Affiliation-F,USAD,0,0,0,0,0,0,0,0,0
+base,Affiliation-F,OmniAnomaly,1,0,3,0,1,0,1,1,3
+base,Affiliation-F,LOF,0,0,1,0,0,0,0,0,1
+base,Affiliation-F,IForest,0,0,1,1,0,1,1,0,2
+base,Affiliation-F,Sub-PCA,1,1,1,0,0,1,1,1,2
+base,Affiliation-F,DCdetector,0,0,0,0,0,0,0,0,0
+base,Affiliation-F,TFMAE,0,0,0,0,0,0,0,0,0
+base,F1-T,MR-TRACE(ZS),3,1,2,3,1,0,6,2,2
+base,F1-T,Opus 4.8 Loop,4,2,2,0,3,1,4,5,3
+base,F1-T,TimeRCD,2,3,1,1,1,0,3,4,1
+base,F1-T,TranAD,0,0,0,0,0,1,0,0,1
+base,F1-T,USAD,0,2,1,1,0,0,1,2,1
+base,F1-T,OmniAnomaly,0,2,1,0,0,2,0,2,3
+base,F1-T,LOF,1,1,0,0,0,0,1,1,0
+base,F1-T,IForest,0,0,2,0,0,0,0,0,2
+base,F1-T,Sub-PCA,1,0,1,0,0,1,1,0,2
+base,F1-T,DCdetector,0,0,0,0,0,0,0,0,0
+base,F1-T,TFMAE,0,0,1,0,0,0,0,0,1
+base,Standard-F1,MR-TRACE(ZS),4,0,2,4,0,0,8,0,2
+base,Standard-F1,Opus 4.8 Loop,4,4,0,0,3,0,4,7,0
+base,Standard-F1,TimeRCD,2,3,2,0,0,0,2,3,2
+base,Standard-F1,TranAD,0,0,0,0,1,0,0,1,0
+base,Standard-F1,USAD,0,2,1,1,0,0,1,2,1
+base,Standard-F1,OmniAnomaly,0,1,1,0,0,4,0,1,5
+base,Standard-F1,LOF,1,0,1,0,0,0,1,0,1
+base,Standard-F1,IForest,0,0,2,0,0,0,0,0,2
+base,Standard-F1,Sub-PCA,0,1,1,0,1,1,0,2,2
+base,Standard-F1,DCdetector,0,0,0,0,0,0,0,0,0
+base,Standard-F1,TFMAE,0,0,1,0,0,0,0,0,1
+base,VUS-PR,MR-TRACE(ZS),3,1,3,3,1,0,6,2,3
+base,VUS-PR,Opus 4.8 Loop,5,3,0,0,3,0,5,6,0
+base,VUS-PR,TimeRCD,2,3,2,1,0,1,3,3,3
+base,VUS-PR,TranAD,0,0,0,1,0,0,1,0,0
+base,VUS-PR,USAD,0,2,1,0,1,0,0,3,1
+base,VUS-PR,OmniAnomaly,1,0,1,0,0,2,1,0,3
+base,VUS-PR,LOF,0,1,0,0,0,0,0,1,0
+base,VUS-PR,IForest,0,0,2,0,0,0,0,0,2
+base,VUS-PR,Sub-PCA,0,1,2,0,0,2,0,1,4
+base,VUS-PR,DCdetector,0,0,0,0,0,0,0,0,0
+base,VUS-PR,TFMAE,0,0,0,0,0,0,0,0,0
+zero,Affiliation-F,MR-TRACE(ZS),1,5,0,2,1,0,3,6,0
+zero,Affiliation-F,TimeRCD,5,1,2,2,0,2,7,1,4
+zero,Affiliation-F,DADA,2,0,1,1,1,1,3,1,2
+zero,Affiliation-F,MOMENT,0,2,0,0,0,0,0,2,0
+zero,Affiliation-F,TimesFM,0,2,2,0,0,0,0,2,2
+zero,Affiliation-F,Chronos,3,1,3,0,0,1,3,1,4
+zero,Affiliation-F,Time MOE,0,0,0,0,0,0,0,0,0
+zero,Affiliation-F,MovingVar.,0,0,4,0,3,1,0,3,5
+zero,F1-T,MR-TRACE(ZS),4,3,1,4,1,0,8,4,1
+zero,F1-T,TimeRCD,5,2,2,1,4,0,6,6,2
+zero,F1-T,DADA,1,1,0,0,0,4,1,1,4
+zero,F1-T,MOMENT,0,0,2,0,0,0,0,0,2
+zero,F1-T,TimesFM,1,1,2,0,0,0,1,1,2
+zero,F1-T,Chronos,0,2,3,0,0,0,0,2,3
+zero,F1-T,Time MOE,0,1,0,0,0,0,0,1,0
+zero,F1-T,MovingVar.,0,1,1,0,0,1,0,1,2
+zero,Standard-F1,MR-TRACE(ZS),4,4,1,5,0,0,9,4,1
+zero,Standard-F1,TimeRCD,6,2,1,0,2,3,6,4,4
+zero,Standard-F1,DADA,1,1,0,0,2,0,1,3,0
+zero,Standard-F1,MOMENT,0,0,2,0,0,0,0,0,2
+zero,Standard-F1,TimesFM,0,1,2,0,0,0,0,1,2
+zero,Standard-F1,Chronos,0,1,3,0,0,0,0,1,3
+zero,Standard-F1,Time MOE,0,1,0,0,0,0,0,1,0
+zero,Standard-F1,MovingVar.,0,1,2,0,1,2,0,2,4
+zero,VUS-PR,MR-TRACE(ZS),5,4,0,4,1,0,9,5,0
+zero,VUS-PR,TimeRCD,5,3,1,1,1,2,6,4,3
+zero,VUS-PR,DADA,1,0,1,0,2,2,1,2,3
+zero,VUS-PR,MOMENT,0,1,1,0,0,0,0,1,1
+zero,VUS-PR,TimesFM,0,2,1,0,0,1,0,2,2
+zero,VUS-PR,Chronos,0,0,4,0,0,0,0,0,4
+zero,VUS-PR,Time MOE,0,0,1,0,0,0,0,0,1
+zero,VUS-PR,MovingVar.,0,1,2,0,1,0,0,2,2
+direct,Affiliation-F,MR-TRACE(ZS),2,2,7,1,1,3,3,3,10
+direct,Affiliation-F,Opus 4.8 Loop,5,4,2,2,3,0,7,7,2
+direct,Affiliation-F,TimeRCD,4,5,2,2,1,2,6,6,4
+direct,F1-T,MR-TRACE(ZS),4,1,6,4,0,1,8,1,7
+direct,F1-T,Opus 4.8 Loop,4,5,2,0,4,1,4,9,3
+direct,F1-T,TimeRCD,3,5,3,1,1,3,4,6,6
+direct,Standard-F1,MR-TRACE(ZS),4,1,6,4,1,0,8,2,6
+direct,Standard-F1,Opus 4.8 Loop,4,5,2,1,3,1,5,8,3
+direct,Standard-F1,TimeRCD,3,5,3,0,1,4,3,6,7
+direct,VUS-PR,MR-TRACE(ZS),4,2,5,4,1,0,8,3,5
+direct,VUS-PR,Opus 4.8 Loop,5,3,3,0,4,1,5,7,4
+direct,VUS-PR,TimeRCD,2,6,3,1,0,4,3,6,7

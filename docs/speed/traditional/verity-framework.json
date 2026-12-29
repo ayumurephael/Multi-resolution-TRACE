@@ -1,0 +1,22 @@
+[
+  {
+    "method": "VERITY-AD",
+    "task": "U",
+    "n": 2048,
+    "torch_modules": 0,
+    "sklearn_nn_public_calls": 0,
+    "sklearn_calls_by_package": {
+      "linear_model": 332
+    }
+  },
+  {
+    "method": "VERITY-AD",
+    "task": "U",
+    "n": 8192,
+    "torch_modules": 0,
+    "sklearn_nn_public_calls": 0,
+    "sklearn_calls_by_package": {
+      "linear_model": 332
+    }
+  }
+]

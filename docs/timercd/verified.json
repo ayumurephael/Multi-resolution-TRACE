@@ -1,0 +1,39 @@
+{
+  "pdf_timercd_sha256": "d0b20cddb3f2dd6f6c9d07dc2a5be6bf16c16801dd3ec5aed6c87db42f132505",
+  "pdf_opus_sha256": "b66832ebe9453ceb194f231385db0e3a021a2494f97f0441e0fdce8d1ea64ecf",
+  "mr_source_sha256": "7840bd2125f8f9de09029f2f30735769baf9ea658746100cc08a4947b4a6913c",
+  "scores_sha256": "a170b81c50b015bf5a4f6028843b52cad3b638af818a411bad8215faf72fec4a",
+  "independent_pdf_parsers": [
+    "PyMuPDF",
+    "pdftotext -layout"
+  ],
+  "source_values": {
+    "TimeRCD_table_1_including_duplicate": 1024,
+    "TimeRCD_unique": 960,
+    "Opus_table_2": 64,
+    "MR_TRACE": 64
+  },
+  "total_values": 1088,
+  "unranked_asterisk": 40,
+  "table_2_vs_table_7_matches": 640,
+  "opus_vs_timercd_shared_cells_matching": 512,
+  "shared_cells_in_disagreement": 64,
+  "published_rank_discrepancies": {
+    "zero": [
+      [
+        "VUS-PR",
+        "Chronos",
+        [
+          0,
+          2
+        ],
+        [
+          0,
+          1
+        ]
+      ]
+    ],
+    "full": [],
+    "opus": []
+  }
+}

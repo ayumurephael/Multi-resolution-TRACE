@@ -1,0 +1,3 @@
+{"method": "TopoVoid-0.2B-Acoustic", "task": "U", "n": 2048, "nn_modules": 86, "parameters": 5955769, "max_recursive_count": 5955769, "distinct_parameter_tensors": 126}
+{"method": "TopoVoid-0.2B-Acoustic", "task": "M", "n": 2048, "nn_modules": 184, "parameters": 7016259, "max_recursive_count": 5955769, "distinct_parameter_tensors": 272}
+{"method": "VERITY-AD", "task": "U", "n": 2048, "nn_modules": 0, "parameters": 0, "max_recursive_count": 0, "distinct_parameter_tensors": 0}

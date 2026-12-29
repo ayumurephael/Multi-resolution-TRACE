@@ -1,0 +1,2 @@
+{"mode": "default", "python": "3.10.12", "packages": {"scipy": "1.15.3", "torch": "2.10.0", "scikit-learn": "1.7.2", "numpy": "2.2.6", "pandas": "2.3.3", "numba": "0.61.2", "stumpy": "1.13.0", "tslearn": "0.6.4", "arch": "7.2.0", "hurst": null, "hnswlib": null, "pybind11": null}}
+{"mode": "compat", "python": "3.10.12", "packages": {"scipy": "1.15.3", "torch": "2.10.0", "scikit-learn": "1.5.2", "numpy": "1.26.4", "pandas": "2.3.3", "numba": "0.61.2", "stumpy": "1.13.0", "tslearn": "0.6.4", "arch": "7.2.0", "hurst": "0.0.5", "hnswlib": "0.8.0", "pybind11": "2.13.6"}}

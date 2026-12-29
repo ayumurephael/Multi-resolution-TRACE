@@ -1,0 +1,314 @@
+[
+  {
+    "method": "period",
+    "task": "U",
+    "n": 2048,
+    "values": [
+      125,
+      125,
+      177
+    ]
+  },
+  {
+    "method": "PCA",
+    "task": "U",
+    "n": 2048,
+    "components": [
+      125,
+      125
+    ]
+  },
+  {
+    "method": "OCSVM",
+    "task": "U",
+    "n": 2048,
+    "support_vectors": [
+      631,
+      125
+    ]
+  },
+  {
+    "method": "IForest",
+    "task": "U",
+    "n": 2048,
+    "trees": 200,
+    "nodes": 2168
+  },
+  {
+    "method": "Sub-IForest",
+    "task": "U",
+    "n": 2048,
+    "trees": 150,
+    "nodes": 1650
+  },
+  {
+    "method": "KMeansAD",
+    "task": "U",
+    "n": 2048,
+    "centers": [
+      10,
+      125
+    ]
+  },
+  {
+    "method": "HBOS",
+    "task": "U",
+    "n": 2048,
+    "hist": [
+      10,
+      125
+    ],
+    "edges": [
+      11,
+      125
+    ]
+  },
+  {
+    "method": "LOF",
+    "task": "U",
+    "n": 2048,
+    "fit_X": [
+      1924,
+      125
+    ]
+  },
+  {
+    "method": "KNN",
+    "task": "U",
+    "n": 2048,
+    "fit_X": [
+      1924,
+      125
+    ]
+  },
+  {
+    "method": "period",
+    "task": "U",
+    "n": 8192,
+    "values": [
+      12,
+      19,
+      125
+    ]
+  },
+  {
+    "method": "PCA",
+    "task": "U",
+    "n": 8192,
+    "components": [
+      12,
+      12
+    ]
+  },
+  {
+    "method": "OCSVM",
+    "task": "U",
+    "n": 8192,
+    "support_vectors": [
+      679,
+      19
+    ]
+  },
+  {
+    "method": "IForest",
+    "task": "U",
+    "n": 8192,
+    "trees": 200,
+    "nodes": 2346
+  },
+  {
+    "method": "Sub-IForest",
+    "task": "U",
+    "n": 8192,
+    "trees": 150,
+    "nodes": 1718
+  },
+  {
+    "method": "KMeansAD",
+    "task": "U",
+    "n": 8192,
+    "centers": [
+      10,
+      19
+    ]
+  },
+  {
+    "method": "HBOS",
+    "task": "U",
+    "n": 8192,
+    "hist": [
+      10,
+      12
+    ],
+    "edges": [
+      11,
+      12
+    ]
+  },
+  {
+    "method": "LOF",
+    "task": "U",
+    "n": 8192,
+    "fit_X": [
+      8174,
+      19
+    ]
+  },
+  {
+    "method": "KNN",
+    "task": "U",
+    "n": 8192,
+    "fit_X": [
+      8174,
+      19
+    ]
+  },
+  {
+    "method": "PCA",
+    "task": "M",
+    "n": 2048,
+    "components": [
+      1,
+      900
+    ]
+  },
+  {
+    "method": "OCSVM",
+    "task": "M",
+    "n": 2048,
+    "support_vectors": [
+      207,
+      19
+    ]
+  },
+  {
+    "method": "IForest",
+    "task": "M",
+    "n": 2048,
+    "trees": 25,
+    "nodes": 3855
+  },
+  {
+    "method": "KMeansAD",
+    "task": "M",
+    "n": 2048,
+    "centers": [
+      10,
+      760
+    ]
+  },
+  {
+    "method": "HBOS",
+    "task": "M",
+    "n": 2048,
+    "hist": [
+      30,
+      19
+    ],
+    "edges": [
+      31,
+      19
+    ]
+  },
+  {
+    "method": "LOF",
+    "task": "M",
+    "n": 2048,
+    "fit_X": [
+      2048,
+      19
+    ]
+  },
+  {
+    "method": "KNN",
+    "task": "M",
+    "n": 2048,
+    "fit_X": [
+      2048,
+      19
+    ]
+  },
+  {
+    "method": "CBLOF",
+    "task": "M",
+    "n": 2048,
+    "centers": [
+      4,
+      19
+    ]
+  },
+  {
+    "method": "PCA",
+    "task": "M",
+    "n": 8192,
+    "components": [
+      1,
+      1300
+    ]
+  },
+  {
+    "method": "OCSVM",
+    "task": "M",
+    "n": 8192,
+    "support_vectors": [
+      207,
+      19
+    ]
+  },
+  {
+    "method": "IForest",
+    "task": "M",
+    "n": 8192,
+    "trees": 25,
+    "nodes": 3447
+  },
+  {
+    "method": "KMeansAD",
+    "task": "M",
+    "n": 8192,
+    "centers": [
+      10,
+      760
+    ]
+  },
+  {
+    "method": "HBOS",
+    "task": "M",
+    "n": 8192,
+    "hist": [
+      30,
+      19
+    ],
+    "edges": [
+      31,
+      19
+    ]
+  },
+  {
+    "method": "LOF",
+    "task": "M",
+    "n": 8192,
+    "fit_X": [
+      8192,
+      19
+    ]
+  },
+  {
+    "method": "KNN",
+    "task": "M",
+    "n": 8192,
+    "fit_X": [
+      8192,
+      19
+    ]
+  },
+  {
+    "method": "CBLOF",
+    "task": "M",
+    "n": 8192,
+    "centers": [
+      4,
+      19
+    ]
+  }
+]

@@ -443,7 +443,11 @@ def _read(q, mixed, prior, bias):
     key_pos = positions.repeat(mixed.size(-2) // p)
     single = key_pos.numel() <= SOURCE_TILE
     parts = []
-    for t in _slices(p, TIME_TILE):
+    # Combine independent rows only. Leave the source blocks, denominator
+    # and their reduction order unchanged. Bound the working set at wide N.
+    grouped = (q.is_cuda and torch.cuda.get_device_capability(q.device)[0] == 9
+               and p % TIME_TILE == 0 and q.size(0) * q.size(2) <= 48)
+    for t in _slices(p, p if grouped else TIME_TILE):
         state = None
         for j in _slices(key_pos.numel(), SOURCE_TILE):
             ids = (positions[t, None] - key_pos[None, j]).clamp_(-r, r).add_(r)
@@ -532,20 +536,27 @@ class DualStreamBlock(nn.Module):
             self.c_ff_norm = nn.LayerNorm(256, bias=False)
             self.c_ff = feed_forward(256, bias=False)
 
-    def forward(self, temporal, relational, valid):
+    def forward(self, temporal, relational, valid, *, dense=False):
         time_input = self.time_norm(temporal).flatten(0, 1)
         ok = valid.flatten(0, 1)
         context = self.time_attention(time_input, time_input, ok, ok)
-        a = masked_rows(temporal + context.reshape_as(temporal), valid)
+        a = temporal + context.reshape_as(temporal)
+        if not dense:
+            a = masked_rows(a, valid)
         if self.channel_attention is None:
             # There is no legal donor. The zero-initialized relation stream
             # stays zero because its normalization and FFN have no bias.
-            return masked_rows(a + self.t_ff(self.t_ff_norm(a)), valid), None
+            h = a + self.t_ff(self.t_ff_norm(a))
+            return (h if dense else masked_rows(h, valid)), None
         evidence = self.channel_attention(self.channel_norm(a), relational, valid)
-        b = masked_rows(relational + evidence, valid)
-        temporal = masked_rows(a + self.t_ff(self.t_ff_norm(a)), valid)
-        relational = masked_rows(b + self.c_ff(self.c_ff_norm(b)), valid)
-        return temporal, relational
+        b = relational + evidence
+        if not dense:
+            b = masked_rows(b, valid)
+        temporal = a + self.t_ff(self.t_ff_norm(a))
+        relational = b + self.c_ff(self.c_ff_norm(b))
+        if dense:
+            return temporal, relational
+        return masked_rows(temporal, valid), masked_rows(relational, valid)
 
 
 class SingleValue(nn.Module):
@@ -761,7 +772,9 @@ class MRTrace(nn.Module):
         temporal = (feats + pos[:, None].float()).masked_fill(~valid[..., None], 0.)
         relational = None if self.univariate else torch.zeros_like(temporal)
         for block in self.blocks:
-            temporal, relational = block(temporal, relational, valid)
+            # Every finite, contiguous input produces at least one observed
+            # value in every token, even in the last partial patch.
+            temporal, relational = block(temporal, relational, valid, dense=True)
         h = self.t_final(temporal)
         if self.c_final is not None:
             h = torch.cat((h, self.c_final(relational)), dim=-1)
@@ -791,6 +804,8 @@ class MRTrace(nn.Module):
             features[d], masks[d], observations[d] = self._encode(x, seen, clock, rows, d)
             clocks[d], valid_clocks[d] = centers(clock, rows, 8 * d)
         h = self.atf(features, masks, clocks, valid_clocks)
+        # Keep the original GEMM shapes. Larger decoder batches can change
+        # the last BF16 bit even when the fused hidden states are identical.
         step = min(PATCH_TILE, max(1, 8192 // (b * n * 8)))
         scores = [self._decode(h[:, :, a:a+step], observations[1][:, :, a*8:(a+step)*8])
                   for a in range(0, h.shape[2], step)]

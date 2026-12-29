@@ -59,7 +59,11 @@ python -m shifted_attention.evaluation tsb --checkpoint models/MR-TRACE-19k.pt -
 
 换用 `--split U` 或 `--split M` 可单独评测。预测与评分也能分开执行，先在最后一条命令追加 `--predict-only`，再运行 `python -m shifted_attention.evaluation score-tsb --data benchmarks --output results/mr-trace-zs-v2`。检查 `prediction-manifest.json` 中的 `mr-trace-zs-v2` 标识和 `summary.json` 的 `file_macro_percent`，U 和 M 应分别有 350 和 180 条结果。
 
-## 3　TimeRCD 与历史评测
+## 3　TimeRCD 表 1 与历史评测
+
+新版 MR-TRACE(ZS) 19k 的论文协议请使用 [专用评测脚本](docs/timercd/run_timercd.py)。[结果表和复现命令](docs/timercd/README.md) 包含 11 个单变量来源、5 个多变量来源及 768 个文件的逐项指标。保留的历史命令使用另一条推理路径。
+
+### 历史版本
 
 ```bash
 python -m shifted_attention.evaluation prepare --data benchmarks --assets tsad metrics

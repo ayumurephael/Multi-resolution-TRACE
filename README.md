@@ -24,6 +24,12 @@ MR-TRACE(ZS) achieved **58.0537%** VUS-PR on TSB-AD-U and **59.8487%** on TSB-AD
 
 The results use a replay of the frozen 19k logits with the submitted scoring pipeline. The official U and M runners were checked on individual series. Device and precision differences can slightly change scores.
 
+## TimeRCD Table 1
+
+On the separate TimeRCD suffix evaluation, MR-TRACE(ZS) achieved **48.68%** univariate and **47.23%** multivariate VUS-PR when averaging datasets equally. The corresponding means computed from the published TimeRCD rows are 50.55% and 25.99%. Six univariate suffixes had no positive examples and were excluded from the metric averages.
+
+[Four metrics across 16 datasets, file counts and reproduction](docs/timercd/README.md)
+
 ## Detector size and inference latency
 
 Times are median seconds per input over three timed runs after warm-up on one shared NVIDIA H100 PCIe. U has one channel and M has 19. Columns give sequence lengths in samples. Counts cover the anomaly detection path.

@@ -18,6 +18,8 @@ def _drop_localizer(model):
         raise ValueError("A TSAD-only export requires TRACE without its reconstruction head")
     fields = ("evidence_compress", "root_score", "gru_cell", "gru_norm", "acer_qnorm", "acer_enorm",
               "acer_ffnorm", "acer_q", "acer_k", "acer_v", "acer_gate", "acer_out", "acer_lag", "acer_ff")
+    if hasattr(model, "root_theta"):
+        fields += ("root_theta", "root_bias")
     for name in fields:
         delattr(model, name)
     if any(name.startswith(("acer_", "gru_", "root_", "evidence_")) for name in model.state_dict()):
@@ -81,11 +83,9 @@ class Predictor:
         self.use_bfloat16 = self.device.type == "cuda" and torch.cuda.get_device_capability(self.device)[0] >= 8
         self.precision = "bf16-matmul-fp32-state" if self.use_bfloat16 else "fp32"
         # Training snapshots contain Python/NumPy optimizer and RNG state. Only load trusted ones.
-        from ._mr_trace_weights import NAME, SHA256, load_weights
-        if Path(path).name == NAME or digest(path) == SHA256:
-            ckpt = dict(model_config=asdict(GainMultiResolutionConfig()), model=load_weights(path))
-        else:
-            ckpt = torch.load(Path(path), map_location="cpu", weights_only=weights_only)
+        ckpt = torch.load(Path(path), map_location="cpu", weights_only=weights_only)
+        if not isinstance(ckpt, dict) or "model_config" not in ckpt or "model" not in ckpt:
+            raise ValueError("Expected an explicit model_config and model, old bare weights are incompatible")
         config = dict(ckpt["model_config"])
         weights = ckpt["model"]
         cfg = config_from_checkpoint(config)
@@ -128,6 +128,10 @@ class Predictor:
             raise ValueError("Export parameter count differs from its declared model")
         self.model.to(self.device).eval().requires_grad_(False)
 
+    @property
+    def raw_trace(self):
+        return hasattr(getattr(getattr(self, "model", None), "config", None), "input_normalization")
+
     def outer_scores(self, observations, grid="six"):
         """Full-file context expansion. No labels, file name, reference prefix or timestamps."""
         from .softplus import SixScaleSoftplus
@@ -136,16 +140,19 @@ class Predictor:
     def _window_tensors(self, series, time, stats, tasks, *, root_span=None):
         if self.tsad_only and tasks != "tsad":
             raise ValueError("TSAD-only release does not contain a localizer")
-        center, scale = stats
         valid = np.isfinite(series)
-        values = np.where(valid, np.clip((series - center) / scale, -30, 30), 0)
+        if self.raw_trace:
+            values = np.where(valid, series, 0.)
+        else:
+            center, scale = stats
+            values = np.where(valid, np.clip((series - center) / scale, -30, 30), 0)
         def tensor(x, dtype):
             return torch.as_tensor(np.ascontiguousarray(x), dtype=dtype, device=self.device).unsqueeze(0)
         kwargs = {"tasks": tasks} if self.is_acer else {}
         if root_span is not None:
             kwargs["root_span"] = root_span
         with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.use_bfloat16):
-            return self.model(tensor(values, torch.float32), tensor(valid, torch.bool),
+            return self.model(tensor(values, torch.float64 if self.raw_trace else torch.float32), tensor(valid, torch.bool),
                               tensor(time - time[0], torch.float64),
                               tensor(np.ones(series.shape[1], dtype=bool), torch.bool), **kwargs)
 
@@ -154,18 +161,18 @@ class Predictor:
         result = self._window_tensors(series, time, stats, tasks)
         return {k: (v[0].float() if k.endswith("_logits") else v[0]).detach().cpu().numpy()
                 for k, v in result.items()
-                if k in ("root_logits", "root_valid", "anomaly_logits", "anomaly_valid")}
+                if k in ("root_logits", "root_valid", "root_scores", "root_round_scores", "anomaly_logits", "anomaly_valid")}
 
     def anomaly(self, series, time, first=0, ref=None, width=2048, stride=None):
         if stride is None:
             stride=512 if getattr(self,"is_trace",False) else 1024
         total = np.zeros(len(series) - first, dtype=np.float64)
         hits = np.zeros(len(total), dtype=np.int32)
-        fixed = None if ref is None else normalizer(ref)
+        fixed = None if ref is None or self.raw_trace else normalizer(ref)
         for rel in starts(len(total), width, stride):
             a = first + rel
             b = min(len(series), a + width)
-            stats = fixed if fixed is not None else normalizer(series[max(0, a-512):a])
+            stats = None if self.raw_trace else (fixed if fixed is not None else normalizer(series[max(0, a-512):a]))
             out = self.window(series[a:b], time[a:b], stats,
                               **({"tasks":"tsad"} if getattr(self,"is_acer",False) else {}))
             valid = out["anomaly_valid"].reshape(-1)
@@ -178,12 +185,51 @@ class Predictor:
         return np.where(hits>0, 1/(1+np.exp(-np.clip(mean,-700,700))), 0), hits
 
     @torch.inference_mode()
+    def root_ranking(self, series, time, a, b, ref=None, *, equal_context=False):
+        """Raw scores for all eligible channels. Peak each round before blending.
+
+        Fault-only follows the 512/128 event protocol. Equal context uses a
+        single window with the onset in its middle. In either case the model
+        sees the original polarity, all receivers and all available evidence.
+        """
+        if self.tsad_only or not self.raw_trace:
+            raise ValueError("Two-round ranking requires a joint TRACE checkpoint")
+        series, time = np.asarray(series), np.asarray(time)
+        if series.ndim != 2 or time.shape != (len(series),) or not 0 <= a < b <= len(series):
+            raise ValueError("Expected [T,C] observations and a valid event")
+        if equal_context:
+            h = min(256, a, b-a)
+            if not h:
+                raise ValueError("Equal context requires prehistory")
+            a, b = a-h, a+h
+        indices = starts(b-a, 512, 128)
+        peaks = np.full((2, series.shape[1]), -np.inf)
+        live = np.zeros(series.shape[1], dtype=bool)
+        for rel in indices:
+            sl = slice(a+rel, min(b, a+rel+512))
+            out = self.window(series[sl], time[sl], None, tasks="rca")
+            valid, values = out["root_valid"], out["root_round_scores"]
+            if not np.isfinite(values[:, valid]).all():
+                raise ValueError("Nonfinite valid root scores")
+            live |= valid
+            peaks[:, valid] = np.maximum(peaks[:, valid], values[:, valid])
+        if len(indices) == 1:
+            scores = out["root_scores"].astype(np.float64)
+        else:
+            alpha = self.model.root_theta.float().sigmoid().item()
+            peaks[:, ~live] = 0.
+            scores = alpha * peaks[0] + (1.-alpha) * peaks[1]
+        return np.where(live, scores, 0.), live, len(indices)
+
+    @torch.inference_mode()
     def root_local(self, series, time, a, b, ref=None):
         """Local event ranking for [a,b). Output scores are not probabilities.
 
         Use the original negative-polarity single pass, 4 pre-onset and 8 onset/post
         patches, cross-channel LSE4 correction, temporal max and three-round EMA.
         """
+        if self.raw_trace:
+            raise ValueError("TRACE requires full-window receivers. Use root_ranking(equal_context=True).")
         if self.tsad_only or not self.is_mr or self.model.config.patch_width != 8:
             raise ValueError("Local ranking requires a joint MR-TRACE checkpoint")
         series, time = np.asarray(series), np.asarray(time)
@@ -213,6 +259,10 @@ class Predictor:
     def root(self, series, time, a, b, ref=None):
         if self.tsad_only:
             raise ValueError("TSAD-only release does not contain a localizer")
+        if self.raw_trace:
+            scores, live, n = self.root_ranking(series, time, a, b)
+            logits = scores + self.model.root_bias.detach().item()
+            return np.where(live, 1./(1.+np.exp(-np.clip(logits,-700,700))), 0.), live, n
         stats = normalizer(ref if ref is not None else series[max(0,a-512):a])
         score = np.zeros(series.shape[1])
         evidence = np.zeros(series.shape[1], dtype=bool)

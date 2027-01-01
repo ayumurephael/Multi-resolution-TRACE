@@ -91,6 +91,23 @@ def test_all_three_protocols(tmp_path):
             assert rows[2]["mode"]=="process" and float(rows[2]["root_ap"])==report["root_map"]
 
 
+def test_trace_validation_excludes_unseen_and_preserves_pre_sigmoid_ranks(tmp_path):
+    class TraceModel(ToyModel):
+        def forward(self, *args):
+            out = super().forward(*args)
+            # FP32 sigmoid is 1 for every candidate. Event 2 has visible roots
+            # at 0, a visible negative at 1, an unknown at 2 and an unseen
+            # positive at 3. Only the first two channels may enter its AP.
+            z = out["root_logits"]
+            raw = 50. - torch.arange(z.size(1), dtype=z.dtype).expand_as(z)
+            out.update(root_scores=raw, root_logits=raw)
+            return out
+    report = validate(TraceModel(), ToyCorpus(), np.array([2]), tmp_path, torch.device("cpu"), 1, 0, "selection")
+    assert report["root_map"] == 1.
+    assert report["root_pooled"]["known"] == 2
+    assert report["denominators"]["positive_roots_without_evidence"] == 1
+
+
 def test_merged_rank_ties_and_flushed_fragments(tmp_path):
     paths=[]
     chunks=[([1.,.8,.4],[1,0,1]),([.8,.4,0.],[1,0,1])]

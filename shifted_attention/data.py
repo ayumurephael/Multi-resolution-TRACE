@@ -339,7 +339,7 @@ def collate(samples):
     length = max(s["values"].shape[0] for s in samples)
     width = max(s["values"].shape[1] for s in samples)
     result = {k:torch.zeros((batch, length, width),dtype=dtype) for k,dtype in
-              (("values",torch.float32),("observed",torch.bool))}
+              (("values",samples[0]["values"].dtype),("observed",torch.bool))}
     for key in ("time","row_valid","Y","Y_known"):
         result[key] = torch.zeros((batch,length),dtype=torch.float64 if key=="time" else torch.bool)
     for key in ("channel_valid","R","R_known","E"):

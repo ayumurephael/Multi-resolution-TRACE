@@ -23,8 +23,9 @@ def affinities(rq, rk, vis, alpha):
     z = (c * a[..., None]).masked_fill(~ok, -torch.inf)
     z = torch.where((count > 0)[..., None], z, 0.)
     s = (torch.logsumexp(z, -1) - count.clamp_min(1).to(q.dtype).log()) / a
-    f = k.flatten(-2) / kok.sum(-1, keepdim=True).clamp_min(1).to(k.dtype).sqrt()
-    g = (f @ f.transpose(-2, -1)).square()
+    kk = torch.einsum("bhkipe,bhkjpe->bhkijp", k, k)
+    size = kok.sum(-1).clamp_min(1).to(k.dtype)
+    g = kk.square().sum(-1) / (size[...,None] * size[...,None,:]).sqrt()
     return s.masked_fill(count == 0, 0.), g, count
 
 

@@ -338,6 +338,40 @@ def masked_logmeanexp(logits, valid, inverse_temperature=1.):
     return torch.where(n > 0, z, 0.), n > 0
 
 
+def two_round_readout(rounds, valid, theta, bias):
+    """Reduce [B,2,C,P] *after* collecting all receivers and both rounds.
+
+    Center only across observed channels at the same receiver time. Eligibility
+    and label availability are loss masks, not features of this calculation.
+    Within a round, amax shares a subgradient across tied valid peaks. Empty
+    channels have a neutral placeholder and a zero derivative, including for
+    the shared classification bias.
+    """
+    if (rounds.ndim != 4 or rounds.shape[1] != 2 or valid.shape != rounds[:, 0].shape
+            or valid.dtype != torch.bool or theta.ndim != 0 or bias.ndim != 0):
+        raise ValueError("Expected two score maps [B,2,C,P], valid [B,C,P] and two scalars")
+    dtype = torch.float64 if rounds.dtype == torch.float64 else torch.float32
+    mask = valid[:, None]
+    z = rounds.to(dtype).masked_fill(~mask, 0.)
+    n = mask.sum(2, keepdim=True)
+    center = z.sum(2, keepdim=True) / n.clamp_min(1).to(dtype)
+    relative = z - torch.where(n >= 2, center, 0.)
+    live = valid.any(-1)
+    peaks = relative.masked_fill(~mask, -torch.inf).amax(-1)
+    peaks = torch.where(live[:, None], peaks, 0.)
+    first = theta.to(dtype).sigmoid()
+    scores = first * peaks[:, 0] + (1. - first) * peaks[:, 1]
+    return {
+        "root_scores": scores,
+        "root_logits": torch.where(live, scores + bias, 0.),
+        "root_first_logits": torch.where(live, peaks[:, 0] + bias, 0.),
+        "root_valid": live,
+        "root_rounds": z,
+        "root_round_scores": peaks,
+        "patch_valid": valid,
+    }
+
+
 class SRSAACER(SRSA):
     """Dual-stream encoder with system evidence and conditional patch-to-root readout."""
     def __init__(self, config=None, **kwargs):
@@ -355,7 +389,11 @@ class SRSAACER(SRSA):
     def _tokenize_with_positions(self, values, observed, time, channel_valid, row_valid):
         if hasattr(self, "atf"):
             from .multiresolution import prepare, tokenize_at
-            return tokenize_at(self,*prepare(values,observed,time,channel_valid,row_valid),1)[:4]
+            x, seen, clock, rows = prepare(values, observed, time, channel_valid, row_valid)
+            if self.atf.fine_only:
+                from .trace_normalization import normalize
+                x = normalize(x, seen, dtype=self.tokenizer.skip.weight.dtype)
+            return tokenize_at(self, x, seen, clock, rows, 1)[:4]
         return super()._tokenize_with_positions(values,observed,time,channel_valid,row_valid)
 
     def _build_heads(self,cfg,s,d,w):
@@ -379,6 +417,9 @@ class SRSAACER(SRSA):
         self.acer_lag = nn.Parameter(torch.zeros(cfg.readout_heads,2*cfg.acer_radius+1))
         self.acer_ff = feed_forward(d)
         self.root_score = nn.Sequential(nn.LayerNorm(d), StateLinear(d,1))
+        if isinstance(cfg, GainMultiResolutionConfig) and cfg.acer_iterations == 2:
+            self.root_theta = nn.Parameter(torch.zeros(()))
+            self.root_bias = nn.Parameter(torch.zeros(()))
         if cfg.aux_reconstruction:
             self.mask_embedding = nn.Parameter(torch.empty(s))
             nn.init.normal_(self.mask_embedding, std=.02)
@@ -547,15 +588,22 @@ class SRSAACER(SRSA):
                 state = torch.cat([h for h,_ in outputs],dim=1)
                 memory = torch.cat([s for _,s in outputs],dim=1)
             if all_rounds:
-                rounds.append(torch.where(valid, self.root_score(state).squeeze(-1), 0.))
+                # A BF16 scalar projection rounds off the small difference of
+                # peaks that determines the two-round mixing gradient.
+                with torch.autocast(state.device.type, enabled=False):
+                    logits = self.root_score(state.to(dtype)).squeeze(-1)
+                rounds.append(torch.where(valid, logits, 0.))
         if all_rounds:
             return torch.stack(rounds, dim=1)
         return torch.where(valid, self.root_score(state).squeeze(-1), 0.)
 
     def _iterated_slot_scores(self, H, k, v, valid, e_ok, backend, remat):
         step = self.config.acer_query_tile
+        # During rematerialization retain the two small score maps, never the
+        # recurrent states for the entire window. Every strip sees all K/V.
+        all_rounds = hasattr(self, "root_theta")
         return torch.cat([self._run(self._trace_strip, H[:,:,a:a+step], k, v,
-                                    valid[:,:,a:a+step], e_ok, a, backend,
+                                    valid[:,:,a:a+step], e_ok, a, backend, all_rounds,
                                     rematerialize=remat)
                           for a in range(0,H.shape[2],step)],dim=-1)
 
@@ -588,7 +636,14 @@ class SRSAACER(SRSA):
                                            e_ok, lo, backend, all_rounds=True))
         return tiles[0] if len(tiles) == 1 else torch.cat(tiles, dim=-1)
 
-    def root_from_evidence(self,H,E,m,remat=False,*,return_blocks=False):
+    def root_from_evidence(self,H,E,m,remat=False,*,return_blocks=False,return_readout=False):
+        """Window RCA. The optional legacy block tensor is the final raw map.
+
+        return_readout=True exposes the complete joint objective input, including
+        both maps and the directly supervised first-round classification logit.
+        """
+        if return_blocks and return_readout:
+            raise ValueError("Choose one readout format")
         cfg = self.config
         e_ok = m.any(1)
         k, v = self._evidence_kv(E)
@@ -596,7 +651,16 @@ class SRSAACER(SRSA):
             block = self._slot_root_scores(H,k,v,m,e_ok,remat)
         else:
             block = self._temporal_root_scores(H,k,v,m,e_ok,remat)
-        z,ok = masked_logmeanexp(block,m,cfg.pool_inverse_temperature)
+        if hasattr(self, "root_theta"):
+            result = two_round_readout(block, m, self.root_theta, self.root_bias)
+            if return_readout:
+                return result
+            z, ok = result["root_logits"], result["root_valid"]
+            block = result["root_rounds"][:, -1]
+        else:
+            z,ok = masked_logmeanexp(block,m,cfg.pool_inverse_temperature)
+            if return_readout:
+                return {"root_logits": z, "root_valid": ok}
         return (z,ok,block) if return_blocks else (z,ok)
 
     def _temporal_root_scores(self,H,k,v,m,e_ok,remat):

@@ -1,4 +1,4 @@
-"""Frozen MR-TRACE(ZS) 19k for univariate and multivariate anomaly detection."""
+"""Frozen TRACE for univariate and multivariate anomaly detection."""
 import os
 import threading
 from collections import OrderedDict
@@ -164,7 +164,7 @@ class _Reader:
                 starts = np.arange(0, len(x), d)
                 ends = np.minimum(starts + d, len(x))
                 sums = np.add.reduceat(x, starts, axis=0, dtype=np.float64)
-                pooled = (sums / (ends - starts)[:, None]).astype(np.float32)
+                pooled = sums / (ends - starts)[:, None]
             raw.append(self.view(pooled))
         result = support_scores(x, calibrate(raw), device=self.device)
         if not np.isfinite(result).all():
@@ -180,12 +180,12 @@ def _load(device, checkpoint, univariate):
 def load_reader(device, checkpoint, univariate):
     if device == "auto":
         device = "cuda" if torch.cuda.is_available() else "cpu"
-    return _load(device, checkpoint or os.environ.get("MR_TRACE_WEIGHTS"), univariate)
+    return _load(device, checkpoint or os.environ.get("TRACE_WEIGHTS"), univariate)
 
 
 def score(x, *, device="auto", checkpoint=None):
     """Score a finite [T] or [T, C] array and return float64 scores of shape [T]."""
-    x = np.asarray(x, dtype=np.float32)
+    x = np.asarray(x, dtype=np.float64)
     if x.ndim == 1:
         x = x[:, None]
     if x.ndim != 2 or min(x.shape) < 1 or not np.isfinite(x).all():

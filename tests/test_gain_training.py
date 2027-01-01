@@ -29,7 +29,7 @@ def test_gateway():
     runtime = execution_config(cfg, PROFILE)
     assert (runtime.lme_receivers, runtime.lme_sources, runtime.lme_positions) == (128,128,128)
     assert config_from_checkpoint(asdict(runtime)) == runtime
-    assert cfg.loss_version == "mr-fine-root-bce-point-bce-mask-mse-v2"
+    assert cfg.loss_version == "trace-two-round-bce-point-bce-mask-mse-v3"
     with pytest.raises(ValueError):
         execution_config(cfg, "adaptive-lag-v1")
     for n in (1,4,128):

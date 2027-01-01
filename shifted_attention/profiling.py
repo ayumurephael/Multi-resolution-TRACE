@@ -146,7 +146,7 @@ def profile(dataset,model,widths,repeats,warmup,device):
             if model.config.aux_reconstruction:
                 stable_id = int(bytes(dataset.table[int(idx)]["id"]), 16)
                 selected, count = reconstruction_coordinates(batch,model.config.patch_width,17,
-                                                              [rep // len(indices)], [stable_id])
+                                                              [rep // len(indices)], [stable_id], config=model.config)
             batch={k:value.to(device) for k,value in batch.items() if k!="index"}
             model.zero_grad(set_to_none=True)
             if device.type=="cuda":

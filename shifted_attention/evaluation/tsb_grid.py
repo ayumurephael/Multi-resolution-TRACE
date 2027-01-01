@@ -36,7 +36,7 @@ def _id_hash(idx):
 def _inputs(path):
     # No filename metadata, label or reference interval is ever passed to the model.
     observations = pd.read_csv(path, usecols=lambda c: c != "Label").dropna()
-    x = observations.to_numpy(dtype=np.float32)
+    x = observations.to_numpy(dtype=np.float64)
     if x.ndim != 2 or min(x.shape) == 0 or not np.isfinite(x).all():
         raise ValueError(f"Invalid observations in {path}")
     return x, observations.index.to_numpy(dtype=np.int64)
@@ -63,6 +63,8 @@ def _verify(scores, counts, rows):
 
 def _predict_one(predictor, identity, path, split, output, checkpoint):
     x, rows = _inputs(path)
+    if identity["predictor"] != GainMultiResolutionConfig.expected_architecture:
+        x = x.astype(np.float32)  # Legacy checkpoints were evaluated at CSV FP32.
     descriptor = dict(identity, split=split, file=path.name, source_sha256=digest(path),
                       retained_sha256=_id_hash(rows))
     result = output/split/(path.stem + ".npz")
@@ -107,10 +109,10 @@ def run_grid(args, predictor, grid):
     jobs = [(s, p) for s in splits for p in inventory(args.data, s, False)]
     checkpoint_sha = digest(args.checkpoint)
     if predictor is None:
-        from ._mr_trace_weights import SHA256
-        if checkpoint_sha != SHA256:
-            raise ValueError("Expected the verified MR-TRACE 19k checkpoint")
-        config = GainMultiResolutionConfig()
+        from ._mr_trace_weights import release_config
+        config = release_config(args.checkpoint)
+        if config is None:
+            raise ValueError("Expected a production TRACE export")
         device = torch.device(args.device)
         bf16 = device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8
         precision = "bf16-matmul-fp32-state" if bf16 else "fp32"
@@ -132,7 +134,8 @@ def run_grid(args, predictor, grid):
     if isinstance(config, GainMultiResolutionConfig):
         if grid != "six":
             raise ValueError("MR-TRACE(ZS) requires six external grids")
-        identity.update(protocol_version="mr-trace-zs-v2", model_name="MR-TRACE(ZS)",
+        identity.update(protocol_version="trace-rca2-v3", model_name="TRACE",
+                        normalization=config.input_normalization,
                         inference_path="released-tsad" if predictor is None else "project-model",
                         aggregation="calibrated-six-grid/guard8_768_lin")
     # Use canonical JSON types in memory too, including configs with tuples.

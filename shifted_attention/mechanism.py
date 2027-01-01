@@ -140,7 +140,7 @@ def probe_batch(model, batch, layers=None, *, include_weights=False):
     if not ids or len(set(ids)) != len(ids) or any(i<0 or i>=len(model.blocks) for i in ids):
         raise ValueError("Select distinct valid zero-based encoder layers")
     handles, results = [], {}
-    gain = getattr(model.config, "route_version", None) == "gain-weighted-mm3-v1"
+    gain = getattr(model.config, "route_version", None) == "gain-weighted-mm3-local-gram-v2"
     calls = {i:0 for i in ids}
     def hook_for(index):
         def collect(module,args):

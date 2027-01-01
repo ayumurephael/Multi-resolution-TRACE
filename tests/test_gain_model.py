@@ -63,14 +63,14 @@ def test_gain_config_and_dispatch():
     assert tuple(model.atf.layers[1].keys()) == ("1",)
     assert all(g.scales == (1, 8, 32) for g in model.atf.layers[1]["1"])
     assert sum(p.numel() for p in model.atf.parameters()) == 759_094
-    assert sum(p.numel() for p in model.parameters()) == 33_161_345
+    assert sum(p.numel() for p in model.parameters()) == 33_161_347
     decay, exempt = model.decay_parameter_groups(.05)
     excluded = {id(p) for p in exempt["params"]}
     for block in model.blocks:
         for name in ("theta", "eta", "xi"):
             assert id(getattr(block.channel_attention, name)) in excluded
     model.remove_reconstruction_head()
-    assert sum(p.numel() for p in model.parameters()) == 32_635_264
+    assert sum(p.numel() for p in model.parameters()) == 32_635_266
     _drop_localizer(model)
     assert sum(p.numel() for p in model.parameters()) == 23_176_951
 
@@ -94,7 +94,8 @@ def test_gain_fine_only_masks_tasks_and_padding(t, monkeypatch):
         assert torch.equal(both["root_valid"], valid.any(1))
         for task, prefix in (("tsad", "anomaly"), ("rca", "root")):
             one = net(changed, obs, clock, channels, rows, tasks=task)
-            assert set(one) == {prefix+"_logits", prefix+"_valid"}
+            extras = {"root_rounds", "root_round_scores", "root_scores", "root_first_logits", "patch_valid"} if task == "rca" else set()
+            assert set(one) == {prefix+"_logits", prefix+"_valid"} | extras
             torch.testing.assert_close(one[prefix+"_logits"], both[prefix+"_logits"])
             assert not both[prefix+"_logits"][~one[prefix+"_valid"]].any()
         empty = net(x, obs & False, clock, channels, rows)

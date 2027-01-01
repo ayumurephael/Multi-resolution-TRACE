@@ -76,6 +76,7 @@ def admission(receipt,sha,validation):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("mode",choices=["probe","train","resume"])
+    p.add_argument("--raw-cache",type=Path)
     p.add_argument("--policy",type=Path,required=True)
     p.add_argument("--sha",required=True);p.add_argument("--dataset",type=Path, required=True)
     p.add_argument("--output",type=Path,required=True)
@@ -109,6 +110,10 @@ def main():
     cmd=[sys.executable,"-m","torch.distributed.run","--standalone","--nproc-per-node=6","-m","shifted_attention.train",
          "--dataset",str(args.dataset),"--output",str(args.output),*recipe,"--gru-precision",policy["gru_precision"],"--view-policy",str(args.policy),
          "--activation-extra-gib",*map(str,policy["activation_extra_gib"])]
+    if gain:
+        if not args.raw_cache:
+            raise ValueError("TRACE requires the signed raw replay cache")
+        cmd.extend(["--raw-cache",str(args.raw_cache),"--defer-final-evaluation"])
     if args.mode=="probe":
         cmd.extend(["--throughput-warmup",str(args.warmup),"--throughput-updates",str(args.updates)])
     else:
@@ -147,7 +152,9 @@ def main():
                     or measured["execution_profile"]!=PROFILE
                     or measured["warmup_steps"]!=3000 or measured["checkpoint_interval"]!=8000
                     or measured["recovery_interval"]!=1000 or measured.get("selection_windows") is not None
-                    or measured.get("defer_final_evaluation") or not measured["balance_ranks"]
+                    or not measured.get("defer_final_evaluation") or not measured["balance_ranks"]
+                    or probe_run["contract"]["raw_replay"]["validation"]!=validation["raw_hashes"]
+                    or validation["selection_passes"] != 4 or validation["synthetic_test_passes"] != 0
                     or measured["activation_extra_gib_by_rank"]!=policy["activation_extra_gib"]
                     or probe_run["contract"]["loss_version"]!=cfg.loss_version
                     or probe_run["contract"]["dataset"][0]!=policy["train_manifest"]
@@ -158,7 +165,7 @@ def main():
                    or measured["model_config"].get("token_input_features")!=32
                    or probe_run["contract"]["loss_denominators"][0]!="eligible_known_seen_channels"
                    or probe_run["contract"]["seed"] != 17 or measured["microbatch"]!=1
-                   or probe_run["model_parameters"] != (33_161_345 if gain else 47_044_495)):
+                   or probe_run["model_parameters"] != (33_161_347 if gain else 47_044_495)):
             raise ValueError("stale MR-TRACE workload or training contract")
         if (validation.get("gru_precision") != policy["gru_precision"] or validation.get("uuids") != [c["device_uuid"] for c in policy["cards"]]
                 or validation.get("world_size") != 6 or validation.get("eval_batch") != policy["eval_batch"]

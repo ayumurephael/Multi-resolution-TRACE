@@ -20,7 +20,7 @@ def activation_policy(config, batch, channels, patches, extra_gib=0):
     cells = rows * channels
     # Only the v2 model is shape-qualified for direct long-window
     # execution. This is a storage decision, not a change to its graph.
-    gain=getattr(config,"architecture_id",None)=="mr-trace-w256-atf-gw-srsa-fine-v2"
+    gain=getattr(config,"architecture_id",None)=="mr-trace-w256-atf-gw-srsa-rca2-v3"
     if gain and rows <= 8192 and cells <= 262144 and extra_gib >= 44:
         return direct
     if (rows <= 2048 or (gain and rows<=8192)) and ((cells <= 8192 and extra_gib >= 2)

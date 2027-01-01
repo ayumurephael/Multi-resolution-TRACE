@@ -1,6 +1,6 @@
 """Opt-in GW-SRSA diagnostics for isolated eval windows and retrospective files.
 
-inspect_window consumes a single already normalized window [1,T,N]. Use the
+inspect_window consumes a single raw window [1,T,N]. Use the
 same precision context as production. Gate removals use (stage, target,
 stream, source), e.g. (2, 1, 'time', 32), and renormalize the remaining
 logits. These are interventions on mixture weights, not retrained networks.
@@ -91,7 +91,9 @@ def inspect_window(model, values, observed, time, channels, rows=None, *, window
     seen = mr.prepare(values, observed, time, channels, rows)[1]
     padded = F.pad(seen, (0, (-values.shape[1]) % model.config.patch_width))
     _, evidence = model.point_evidence(h, padded, need_tsad=False)
-    root, live, blocks = model.root_from_evidence(h, evidence, valid, return_blocks=True)
+    result = model.root_from_evidence(h, evidence, valid, return_readout=True)
+    root, live = result["root_logits"], result["root_valid"]
+    blocks = result["root_rounds"][:, -1]
     if candidates is None:
         candidates = channels.bool()
     if candidates.shape != live.shape or candidates.dtype != torch.bool:
@@ -101,6 +103,8 @@ def inspect_window(model, values, observed, time, channels, rows=None, *, window
                   covered_candidates=int((live & candidates).sum()))
     if detail:
         report.update(root_logits=root.cpu(), root_valid=live.cpu(), block_logits=blocks.cpu(),
+                      root_scores=result["root_scores"].cpu(), root_rounds=result["root_rounds"].cpu(),
+                      root_round_scores=result["root_round_scores"].cpu(),
                       block_valid=valid.cpu(), candidate_mask=candidates.detach().cpu())
     return report
 

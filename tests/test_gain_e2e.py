@@ -14,7 +14,7 @@ def test_reference_graph():
         block.channel_attention=Oracle()
     net=SRSAACER(GainMultiResolutionConfig(acer_backend="dense"),execution_profile="gw-srsa-tiled-v2")
     net.load_state_dict(ref.state_dict(),strict=True)
-    assert sum(w.numel() for w in net.parameters())==33_161_345
+    assert sum(w.numel() for w in net.parameters())==33_161_347
     t=257
     x=torch.randn(2,t,4)
     time=1e10+torch.arange(t,dtype=torch.float64).expand(2,t)**1.05

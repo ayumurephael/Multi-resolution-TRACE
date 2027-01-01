@@ -5,10 +5,9 @@ from hashlib import sha256
 import numpy as np
 import pytest
 import torch
-from scipy.special import logsumexp
 
 from shifted_attention import GainMultiResolutionConfig, SRSAACER
-from shifted_attention.evaluation.inference import Predictor, normalizer
+from shifted_attention.evaluation.inference import Predictor
 from shifted_attention.evaluation.rca import score_record
 
 
@@ -52,8 +51,8 @@ def test_local_rounds_keep_full_keys_and_absolute_lag(backend, monkeypatch):
 
     monkeypatch.setattr(acer_slot, "slot_attention", check)
     local = m.local_root_rounds(h, e, ok, 3, 15)
-    assert observed == [(3, 5, 5, 19)] * 3 + [(8, 5, 5, 19)] * 3 + [(13, 2, 5, 19)] * 3
-    assert local.shape == (2, 3, 5, 12)
+    assert observed == [(3, 5, 5, 19)] * 2 + [(8, 5, 5, 19)] * 2 + [(13, 2, 5, 19)] * 2
+    assert local.shape == (2, 2, 5, 12)
     ref = whole[..., 3:15]
     torch.testing.assert_close(local, ref)
     assert not local[1].count_nonzero()
@@ -72,21 +71,30 @@ def test_local_rounds_keep_full_keys_and_absolute_lag(backend, monkeypatch):
 
 
 @pytest.mark.parametrize("a,b", [(3, 6), (119, 224), (300, 590)])
-def test_event_ranking_equals_full_then_crop(a, b):
+def test_event_ranking_uses_entire_window(a, b):
     p = predictor()
     h = min(256, a, b - a)
     t = np.arange(600, dtype=float)
-    x = np.random.default_rng(23).normal(size=(600, 4)).astype("f")
-    ref = None if a < 100 else x[:100]
-    score, valid, n = p.root_local(x, t, a, b, ref)
-    assert n == 1 and valid.all() and score.shape == (4,)
-    center, scale = normalizer(x[:a] if ref is None else ref)
-    with torch.no_grad():
-        full = p._window_tensors(-x[a-h:a+h], t[a-h:a+h], (-center, scale), "rca",
-                                 root_span=(0, (2*h+7)//8))
-    z = full["root_rounds"][0, :, :, max(0, h//8-4):h//8+8].numpy().astype(float)
-    pooled = (z - logsumexp(4*z, axis=1, keepdims=True)/4).max(-1)
-    np.testing.assert_allclose(score, np.array([.60, .24, .16]) @ pooled, atol=2e-6, rtol=2e-6)
+    x = np.random.default_rng(23).normal(size=(600, 4))
+    x[:, 1] = np.nan
+    score, valid, n = p.root_ranking(x, t, a, b, equal_context=True)
+    assert n == 1 and valid.tolist() == [True, False, True, True]
+    out = p.window(x[a-h:a+h], t[a-h:a+h], None, tasks="rca")
+    np.testing.assert_array_equal(score, out["root_scores"])
+
+
+def test_fault_only_peaks_before_blending():
+    p = predictor()
+    t = np.arange(1024)
+    x = np.random.default_rng(23).normal(size=(1024, 4))
+    rounds = np.array([[[1., -5., 1., 0.], [-3., -2., 0., 6.]],
+                       [[0., -6., 4., 0.], [4., -9., 0., 0.]]])
+    def predict(series, time, stats, tasks):
+        return dict(root_round_scores=rounds[int(time[0] > 0)], root_valid=np.array([1,1,1,0], bool))
+    p.window = predict
+    score, valid, n = p.root_ranking(x, t, 0, 1024)
+    assert n == 5 and valid.tolist() == [True,True,True,False]
+    np.testing.assert_array_equal(score, [2.5, -3.5, 2., 0.])
 
 
 def test_invalid_local_protocol():
@@ -94,15 +102,12 @@ def test_invalid_local_protocol():
     x = np.ones((128, 2), dtype="f")
     t = np.arange(128)
     with pytest.raises(ValueError, match="prehistory"):
-        p.root_local(x, t, 0, 64)
-    with pytest.raises(ValueError, match="two or more"):
-        p.root_local(x[:, :1], t, 64, 128)
-    x[:8, 0] = np.nan
-    with pytest.raises(ValueError, match="every patch"):
+        p.root_ranking(x, t, 0, 64, equal_context=True)
+    with pytest.raises(ValueError, match="full-window"):
         p.root_local(x, t, 64, 128)
     p.tsad_only = True
     with pytest.raises(ValueError, match="joint"):
-        p.root_local(x, t, 64, 128)
+        p.root_ranking(x, t, 64, 128)
 
 
 def test_ledger_distinguishes_ranking_from_probabilities(tmp_path):
@@ -115,10 +120,10 @@ def test_ledger_distinguishes_ranking_from_probabilities(tmp_path):
                truth_unit="channel", candidate_ids=columns,
                events=[dict(id="event", start=80, stop=160, status="eligible", targets=["a"])])
     p = predictor()
-    rows, alarm = score_record(p, tmp_path, rec, None, root_readout="local-4x8")
+    rows, alarm = score_record(p, tmp_path, rec, None, root_readout="equal-context")
     assert alarm is None
     assert rows[0]["score_type"] == "ranking" and "max_probability" not in rows[0]
     assert rows[0]["input_span"] == [0, 160]
     assert "metrics" in rows[0]
     with pytest.raises(ValueError, match="given events"):
-        score_record(p, tmp_path, rec, .5, root_readout="local-4x8")
+        score_record(p, tmp_path, rec, .5, root_readout="equal-context")

@@ -1,4 +1,4 @@
-"""The public CLI and the 19k scorer must agree with the cached-grid API."""
+"""The public CLI and the TRACE scorer must agree with the cached-grid API."""
 import json
 from types import SimpleNamespace
 
@@ -28,7 +28,7 @@ def test_end_to_end_grid_order(n):
     raw = {}
     queue = []
     for d in SCALES:
-        signal, _ = block_view(x, d)
+        signal, _ = block_view(x.astype(np.float64), d)
         raw[f"z{d}"] = signal[:, 0]
         queue.append(signal)
 
@@ -55,7 +55,7 @@ def test_invalid_series_rejected_before_loading(x, monkeypatch):
 def test_tampered_release(tmp_path):
     file = tmp_path/"MR-TRACE-19k.pt"
     file.write_bytes(b"invalid")
-    with pytest.raises(ValueError, match="checksum"):
+    with pytest.raises(ValueError, match="TRACE export"):
         load_weights(file)
 
 
@@ -77,8 +77,8 @@ def test_cache_records_zero_shot_protocol(tmp_path, monkeypatch):
         tsb_grid.run_grid(args, predictor, "six")
         record = json.loads((args.output/"prediction-manifest.json").read_bytes())
         assert record["complete"]
-        assert record["identity"]["model_name"] == "MR-TRACE(ZS)"
-        assert record["identity"]["protocol_version"] == "mr-trace-zs-v2"
+        assert record["identity"]["model_name"] == "TRACE"
+        assert record["identity"]["protocol_version"] == "trace-rca2-v3"
         assert record["identity"]["outer_scales"] == list(SCALES)
     assert calls == ["six"]
     with pytest.raises(ValueError, match="six external grids"):
@@ -87,14 +87,13 @@ def test_cache_records_zero_shot_protocol(tmp_path, monkeypatch):
 
 def test_release_cli_selects_detector_without_loading_joint_model(tmp_path, monkeypatch):
     from shifted_attention.evaluation import _mr_trace_weights, tsad
-    from shifted_attention.evaluation.assets import digest
 
     path = tmp_path / "input.csv"
     x = np.arange(2449, dtype="float32")
     pd.DataFrame({"sensor": x, "Label": np.zeros(len(x))}).to_csv(path, index=False)
     checkpoint = tmp_path / "fixture.pt"
     checkpoint.write_bytes(b"test-only")
-    monkeypatch.setattr(_mr_trace_weights, "SHA256", digest(checkpoint))
+    monkeypatch.setattr(_mr_trace_weights, "release_config", lambda p: GainMultiResolutionConfig(aux_reconstruction=False))
     monkeypatch.setattr(tsb_grid, "inventory", lambda *args: [path])
     calls = []
 

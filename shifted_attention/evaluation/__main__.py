@@ -18,7 +18,7 @@ def main(argv=None):
     score.add_argument("--output", type=Path, required=True, help="Directory containing prediction-manifest.json")
     for name in ("timercd","tsb","rca"):
         cmd = cmds.add_parser(name)
-        cmd.add_argument("--checkpoint", type=Path, help="MR-TRACE-19k.pt or a trusted project checkpoint")
+        cmd.add_argument("--checkpoint", type=Path, help="TRACE export or trusted project checkpoint")
         cmd.add_argument("--predictor",choices=["srsa","shifted","severity"] if name=="rca" else ["srsa","shifted","severity","author"],
                          default="srsa")
         cmd.add_argument("--data", type=Path, required=True)
@@ -26,8 +26,8 @@ def main(argv=None):
         cmd.add_argument("--device", default="cuda")
         if name == "rca":
             cmd.add_argument("--ledger", type=Path, required=True)
-            cmd.add_argument("--root-readout", choices=["full", "local-4x8"], default="full",
-                             help="Use full event scoring or MR-TRACE local ranking for given events")
+            cmd.add_argument("--root-readout", choices=["full", "equal-context", "local-4x8"], default="full",
+                             help="TRACE full fault or equal-context windows. local-4x8 is legacy only")
             cmd.add_argument("--threshold", type=float, help="Locked source calibration threshold for alarm-conditioned evaluation")
         else:
             cmd.add_argument("--width", type=int)

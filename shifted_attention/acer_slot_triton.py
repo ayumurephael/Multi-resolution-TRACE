@@ -71,7 +71,13 @@ def _forward(Q, K, V, RX, EV, LAG, O, TOP, MASS, H, N, U, P, START,
         origin = tl.where(hi == -float("inf"), 0., hi)
         rescale = tl.exp(high - origin)
         alpha = tl.exp(ell - origin[:, None])
-        acc = acc * rescale[:, None] + tl.dot(_rn(alpha), v, input_precision="tf32")
+        # The two-round gradient contains a difference of peaks. Keep the
+        # low part of the softmax mass as well, on the same tensor cores.
+        high_part = _rn(alpha)
+        low_part = _rn(alpha - high_part)
+        context = tl.dot(high_part, v, input_precision="tf32")
+        context += tl.dot(low_part, v, input_precision="tf32")
+        acc = acc * rescale[:, None] + context
         mass = mass * rescale + tl.sum(alpha, 1)
         high = hi
     den = tl.maximum(mass, 1.)

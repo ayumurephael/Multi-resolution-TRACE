@@ -114,7 +114,7 @@ def main():
     net=DDP(model,device_ids=[rank],broadcast_buffers=False)
     opt=torch.optim.AdamW(model.decay_parameter_groups(.05),lr=3e-4,betas=(.9,.95))
     def probe(module,t,n,what,b=1):
-        x=torch.randn(b,t,n,device=device)
+        x=torch.randn(b,t,n,device=device,dtype=torch.float64 if gain else torch.float32)
         obs=torch.ones_like(x,dtype=torch.bool);row=obs[:,:,0];cv=obs[:,0,:]
         tm=torch.arange(t,device=device,dtype=torch.float64)[None].expand(b,-1)
         sel=torch.rand(b,n,t//8,device=device)<.15;sel[:,:,0]=False;sel[:,:,-1]=True
@@ -129,7 +129,11 @@ def main():
                     for key in ("anomaly_logits","root_logits"):
                         logits=out[key].float()
                         target=(torch.arange(logits.shape[-1],device=device)[None]%7==0).float().expand_as(logits)
-                        loss=loss+torch.nn.functional.binary_cross_entropy_with_logits(logits,target)
+                        term=torch.nn.functional.binary_cross_entropy_with_logits(logits,target)
+                        if gain and key=="root_logits":
+                            first=torch.nn.functional.binary_cross_entropy_with_logits(out["root_first_logits"].float(),target)
+                            term=(term+cfg.root_aux_weight*first)/(1+cfg.root_aux_weight)
+                        loss=loss+term
                 else:
                     loss=out["anomaly_logits"].float().mean()+out["root_logits"].float().mean()
             if what in ("joint","masked"):loss=loss+out["reconstruction_sse"]/((8*sel.sum()).clamp_min(1))

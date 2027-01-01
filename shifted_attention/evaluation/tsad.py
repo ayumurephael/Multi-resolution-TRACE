@@ -120,9 +120,9 @@ def run(args):
     if not paper:
         grid = getattr(args, "outer_grid", "auto")
         if predictor_name in ("srsa", "shifted"):
-            from ._mr_trace_weights import SHA256
+            from ._mr_trace_weights import release_config
             from .tsb_grid import run_grid
-            if grid in ("auto", "six") and digest(args.checkpoint) == SHA256:
+            if grid in ("auto", "six") and release_config(args.checkpoint) is not None:
                 # Avoid constructing a second full training model on the device.
                 return run_grid(args, None, "six")
             predictor = Predictor(args.checkpoint, args.device)
@@ -176,7 +176,7 @@ def run(args):
             raise ValueError(f"Unexpected label column: {path}")
         original = frame
         frame = original.dropna()
-        x = frame.iloc[:,:-1].to_numpy(dtype=np.float32)
+        x = frame.iloc[:,:-1].to_numpy(dtype=np.float64 if getattr(predictor, "raw_trace", False) else np.float32)
         y = frame["Label"].to_numpy()
         if not np.isin(y,[0,1]).all() or not 0<=prefix<len(y):
             raise ValueError(f"Invalid label/prefix in {path}")
@@ -213,6 +213,7 @@ def run(args):
         rec = {"identity":descriptor,"file":path.name,"split":split,"dataset":group,"start_row_retained":start,
                "n":len(scores),"positive_rows":int(label.sum()),"without_evidence":int((hits==0).sum()),
                "normalization":"authors-scored-input" if predictor_name=="author" else
+                               predictor.model.config.input_normalization if getattr(predictor, "raw_trace", False) else
                                ("designated-prefix" if prefix else "history-only"),"period":sw,
                "reference_positive_rows":int(y[:prefix].sum()),
                "original_rows":len(original),"retained_rows":len(frame),

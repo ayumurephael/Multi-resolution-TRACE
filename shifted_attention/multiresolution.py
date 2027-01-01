@@ -9,6 +9,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .activation_policy import activation_policy
+from .trace_normalization import masked_view, normalize
 
 SCALES = (1, 8, 32)
 
@@ -277,12 +278,16 @@ def forward(net,values,observed,time,channel_valid,row_valid,reconstruction_mask
     if reconstruction_mask is not None and not net.config.aux_reconstruction:
         raise ValueError("Reconstruction unavailable on export")
     x,seen,clock,rows = prepare(values,observed,time,channel_valid,row_valid)
-    native = tokenize_at(net,x,seen,clock,rows,1)
+    robust = net.atf.fine_only
+    if robust and root_span is not None:
+        raise ValueError("TRACE uses full-window RCA and does not restrict receiving patches")
     out = {}
     if not reconstruction_only:
+        clean = normalize(x, seen, dtype=net.tokenizer.skip.weight.dtype) if robust else x
+        native = tokenize_at(net,clean,seen,clock,rows,1)
         masks,obs,features,clocks,valid_clocks,points = {},{},{},{},{},{}
         for d in SCALES:
-            tok,m,obs[d],_,t,rm = native if d==1 else tokenize_at(net,x,seen,clock,rows,d)
+            tok,m,obs[d],_,t,rm = native if d==1 else tokenize_at(net,clean,seen,clock,rows,d)
             masks[d] = m
             if not net.atf.fine_only:
                 points[d] = (t,rm)
@@ -297,8 +302,8 @@ def forward(net,values,observed,time,channel_valid,row_valid,reconstruction_mask
             return {"root_rounds": net.local_root_rounds(enhanced[1], E, masks[1], *root_span),
                     "patch_valid": masks[1]}
         if tasks != "tsad":
-            out["root_logits"],out["root_valid"] = net.root_from_evidence(
-                enhanced[1],E,masks[1],remat)
+            out.update(net.root_from_evidence(enhanced[1], E, masks[1], remat,
+                                              return_readout=True))
         if tasks != "rca" and net.atf.fine_only:
             # Keep the raw fine logit. Only the external full-file scorer applies
             # Softplus, after overlapping-window averaging and interpolation.
@@ -318,9 +323,17 @@ def forward(net,values,observed,time,channel_valid,row_valid,reconstruction_mask
             out["anomaly_logits"],out["anomaly_valid"] = equivalent(
                 torch.stack(logits,-1),torch.stack(supports,-1))
     if reconstruction_mask is not None:
-        # _reconstruction_sum replaces the whole selected native embedding, including
-        # statistics, before encoding; it cannot read the clean multiscale cache.
-        tok,m,obs_pad,pos,_,_ = native
-        out["reconstruction_sse"] = net._reconstruction_sum(tok,m,reconstruction_mask,values,
+        if robust:
+            # Keep selected patches as queries. Their complete embedding is
+            # replaced by _reconstruction_sum before attention. No clean stats.
+            masked,target,obs_pad = masked_view(x,seen,reconstruction_mask,net.config.patch_width,
+                                                dtype=net.tokenizer.skip.weight.dtype)
+            tok,m,_,pos,_,_ = tokenize_at(net,masked,seen,clock,rows,1)
+        else:
+            if reconstruction_only:
+                native = tokenize_at(net,x,seen,clock,rows,1)
+            tok,m,obs_pad,pos,_,_ = native
+            target = values
+        out["reconstruction_sse"] = net._reconstruction_sum(tok,m,reconstruction_mask,target,
                                                            obs_pad,time,row_valid,pos)
     return out

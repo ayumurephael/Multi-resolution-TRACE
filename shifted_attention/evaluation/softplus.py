@@ -68,7 +68,11 @@ class SixScaleSoftplus:
         index = 0
         while index < len(positions):
             current = positions[index:index + batch]
-            windows = [normalize_window(view[t:t + length]) for t in current]
+            if self.zero_shot:
+                # TRACE fits the physical unit once, after combining all masks.
+                windows = [(w, np.isfinite(w)) for t in current for w in (view[t:t + length],)]
+            else:
+                windows = [normalize_window(view[t:t + length]) for t in current]
             windows.extend([windows[-1]] * (batch - len(current)))
             try:
                 logits, valid = self._predict_batch(windows)
@@ -93,7 +97,7 @@ class SixScaleSoftplus:
     @torch.inference_mode()
     def score_with_coverage(self, observations, *, on_grid=None):
         """Optionally observe the restored logits and raw Softplus before fusion."""
-        x = np.asarray(observations, dtype=np.float32)
+        x = np.asarray(observations, dtype=np.float64 if self.zero_shot else np.float32)
         if x.ndim == 1:
             x = x[:, None]
         if x.ndim != 2 or min(x.shape) < 1:
@@ -123,7 +127,7 @@ class SixScaleSoftplus:
             # TSB-AD drops incomplete rows before inference. The diagnostic API can
             # also receive masked rows. Keep the original timeline for that case.
             if not np.isfinite(x).all():
-                center, _ = normalizer(x)
+                center = np.array([np.median(c[np.isfinite(c)]) if np.isfinite(c).any() else 0. for c in x.T])
                 x = np.where(np.isfinite(x), x, center)
             score = fuse(raw, x, device=self.device)
         else:

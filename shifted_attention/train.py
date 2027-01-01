@@ -40,7 +40,8 @@ def masks(batch):
 
 
 MASK_VERSION = "srsa-mask-v1"
-NORMALIZATION_VERSION = "sster-prefix64-median-iqr-clip30-v1"
+from .trace_normalization import VERSION as NORMALIZATION_VERSION, reconstruction_count
+LEGACY_NORMALIZATION = "sster-prefix64-median-iqr-clip30-v1"
 LOSS_VERSION = "acer-window-zlpr-point-bce-masked-scalar-mse-v1"
 MR_LOSS_VERSION = "mr-root-coordinate-bce-point-pooled-bce-masked-scalar-mse-v1"
 DECODER_VERSION = "direct-patch-mlp-v1"
@@ -79,7 +80,11 @@ def scaled_loss(output, batch, valid, weights, config=None):
     # Multi-resolution returns inverse-Softplus of the pooled evidence. The
     # Bernoulli probability of this *logit* is 1-exp(-mean(Softplus(z_d))).
     root_loss = masked_bce_sum if isinstance(config, MultiResolutionConfig) else root_zlpr_sum
-    sums = [root_loss(output["root_logits"], batch["R"], valid[0]),
+    primary = root_loss(output["root_logits"], batch["R"], valid[0])
+    if isinstance(config, GainMultiResolutionConfig):
+        auxiliary = masked_bce_sum(output["root_first_logits"], batch["R"], valid[0])
+        primary = (primary + config.root_aux_weight * auxiliary) / (1. + config.root_aux_weight)
+    sums = [primary,
             masked_bce_sum(output["anomaly_logits"], batch["Y"], valid[1])]
     if "reconstruction_sse" in output:
         sums.append(output["reconstruction_sse"].float().reshape(()))
@@ -89,7 +94,7 @@ def scaled_loss(output, batch, valid, weights, config=None):
     return (numerators * weights).sum(), numerators.detach()
 
 
-def reconstruction_coordinates(batch, w, seed, pass_ids, window_ids, *, report=False):
+def reconstruction_coordinates(batch, w, seed, pass_ids, window_ids, *, report=False, config=None):
     """CPU RNG keyed by stable ID and canonical channel. Draw only on eligible patches."""
     obs = batch["observed"] & batch["channel_valid"][:,None,:] & batch["row_valid"][:,:,None]
     if obs.device.type != "cpu":
@@ -119,7 +124,8 @@ def reconstruction_coordinates(batch, w, seed, pass_ids, window_ids, *, report=F
                 draws[int(torch.randint(n,(1,),generator=generator))] = False
                 restored += 1
             selected[b,i,patches] = draws
-    count = (cells & selected.unsqueeze(-1)).sum(dtype=torch.int64)
+    count = (reconstruction_count(batch, selected, w) if isinstance(config, GainMultiResolutionConfig)
+             else (cells & selected.unsqueeze(-1)).sum(dtype=torch.int64))
     if report:
         # Global sums of these counters describe realized patch and scalar mask rates.
         return selected, count, torch.tensor([proposed, restored, int(eligible.sum()), int(obs.sum())], dtype=torch.int64)
@@ -385,8 +391,16 @@ def run(args):
         for split in ("train","validation","test"):
             build_index(args.dataset/split)
     barrier()
-    train=Corpus(args.dataset/"train")
-    val=Corpus(args.dataset/"validation")
+    trace = isinstance(config, GainMultiResolutionConfig)
+    if trace and not args.fixture:
+        from .raw_replay import RawReplay
+        if not args.raw_cache or not args.defer_final_evaluation:
+            raise ValueError("Use the verified raw cache for train/selection and defer unrelated calibration/test")
+        train=RawReplay(args.dataset/"train",args.raw_cache)
+        val=RawReplay(args.dataset/"validation",args.raw_cache)
+    else:
+        train=Corpus(args.dataset/"train")
+        val=Corpus(args.dataset/"validation")
     test=Corpus(args.dataset/"test")
     select,cal=validation_halves(val.table,tiny=args.fixture)
     subset = None
@@ -404,12 +418,15 @@ def run(args):
     contract=dict(dataset=[d.meta["manifest_sha256"] for d in (train,val,test)],seed=args.seed,
                   steps=args.steps,global_batch=args.global_batch,warmup=args.warmup,interval=args.interval,
                   world=world,microbatch=args.microbatch,model_config=asdict(config),
-                  normalization_version=NORMALIZATION_VERSION,mask_version=MASK_VERSION,
+                  normalization_version=NORMALIZATION_VERSION if trace else LEGACY_NORMALIZATION,mask_version=MASK_VERSION,
                   loss_version=getattr(config,"loss_version",MR_LOSS_VERSION if multi_resolution else LOSS_VERSION),
                   loss_weights=[1.0,1.0,float(config.aux_reconstruction)],
                   decoder_version=getattr(config,"decoder_version",DECODER_VERSION),
                   loss_denominators=["eligible_known_seen_channels" if multi_resolution else "root_windows",
                                      "observed_labelled_points","masked_observed_scalars"])
+    if trace and not args.fixture:
+        contract["raw_replay"] = {"train":train.raw_hashes, "validation":val.raw_hashes}
+        contract["loss_denominators"][-1] = "masked_scalars_with_nonconstant_visible_reference"
     if edition:
         contract["training_edition"]=edition
     if is_replacement(train.table):
@@ -521,7 +538,7 @@ def run(args):
             for batch in microbatches:
                 passes=(batch["ordinal"]//len(train)).tolist()
                 ids=[int(bytes(train.table[int(j)]["id"]),16) for j in batch["index"].tolist()]
-                chosen.append(reconstruction_coordinates(batch,config.patch_width,args.seed,passes,ids,report=True))
+                chosen.append(reconstruction_coordinates(batch,config.patch_width,args.seed,passes,ids,report=True,config=config))
             aux_masks=[draw[0].to(device,non_blocking=True) if kind!="clean" else None for draw,kind in zip(chosen,kinds)]
             masked_draws=[draw for draw,kind in zip(chosen,kinds) if kind!="clean"]
             masked_count=sum((draw[1] for draw in masked_draws),torch.zeros((),dtype=torch.int64))
@@ -600,6 +617,8 @@ def run(args):
                                       **{root_metric:float(loss_logged[0])},tsad_bce=float(loss_logged[1]),
                                       recorded_at_utc=datetime.now(timezone.utc).isoformat(),
                                       step_seconds=now-step_started,
+                                      first_round_weight=(float(model.root_theta.detach().sigmoid()) if trace else None),
+                                      root_intercept=(float(model.root_bias.detach()) if trace else None),
                                       cumulative_training_seconds=meter.state["training_seconds"]+now-meter.train_start,
                                       reconstruction_mse=float(loss_logged[2]) if config.aux_reconstruction else None,
                                       mask_statistics=rates,
@@ -793,6 +812,7 @@ def main():
     p.add_argument("--dataset",type=Path)
     p.add_argument("--output",type=Path)
     p.add_argument("--seed",type=int,default=17)
+    p.add_argument("--raw-cache", type=Path)
     p.add_argument("--steps",type=int,default=30000)
     p.add_argument("--warmup",type=int,default=3000)
     p.add_argument("--interval",type=int,default=2000)

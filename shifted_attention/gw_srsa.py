@@ -6,6 +6,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .attention import accumulation_dtype, masked_rows
+from .gw_gram import patch_gram
 from .gw_lag import read_mixture
 from .gw_mm import solve_mm
 from .srsa import SoftRoutedChannelAttention, _slices, _origin_and_exp
@@ -67,17 +68,13 @@ def _join(parts,dim):
 
 
 def affinities(rq,rk,visible,a,floor,tiles):
-    """Stream LME along time; a single zero-padded key Gram per window/head/slot."""
+    """Stream LME and patchwise squared key cosines per window/head/slot."""
     i_tile,j_tile,p_tile = tiles
     ids=torch.arange(visible.shape[1],device=visible.device)
     vis=visible.transpose(1,2)[:,None,None]
     q,qo=_unit(rq,vis,floor)
     k,ko=_unit(rk,vis,floor)
-    trajectory=k.transpose(3,4).flatten(-2)
-    norm=ko.sum(3,dtype=k.dtype).clamp_min(1.).rsqrt()
-    # Apply normalization after the dot product to avoid a second large copy of K.
-    c=(trajectory @ trajectory.transpose(-1,-2))*(norm.unsqueeze(-1)*norm.unsqueeze(-2))
-    gram=(.5*(c+c.transpose(-1,-2))).square()
+    gram=patch_gram(k,ko,p_tile)
     reduce=_UnitLME.apply
     if (q.is_cuda and q.dtype==torch.float32 and p_tile<=128 and q.size(3)>=16
             and q.size(4)>=16 and torch.cuda.get_device_capability(q.device)[0]>=9

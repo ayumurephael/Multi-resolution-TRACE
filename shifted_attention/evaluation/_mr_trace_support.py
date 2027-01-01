@@ -1,4 +1,4 @@
-"""Inference-only six-rate calibration and local evidence for MR-TRACE 19k."""
+"""Inference-only six-rate calibration and local evidence for TRACE."""
 import numpy as np
 
 RATES = (1, 2, 4, 8, 16, 32)
@@ -159,15 +159,21 @@ def _grouped_evidence(arrays, indices, device):
         return result
 
 
+def _support_unit(row):
+    """Dimensionless residual for a nonconstant support signal, in either path."""
+    z = row.astype(np.float64)
+    z -= z.mean()
+    z /= np.abs(z).max()
+    return (z / np.sqrt(np.mean(z*z))).astype(np.float32)
+
+
 def _grouped_add(total, y, rows, keys, device):
     """Pool on CPU to retain NumPy rounding and fuse channels in reference order."""
     n = len(y)
     active = []
     for row in rows:
         if row.min() != row.max():
-            z = row.astype(np.float64)
-            z -= z.mean()
-            active.append((z / np.sqrt(np.mean(z*z) + 1.e-5)).astype(np.float32))
+            active.append(_support_unit(row))
     if not active:
         return
     arrays = []
@@ -240,7 +246,7 @@ def _add(total, y, paired, length, d):
 
 def support_scores(x, native, *, device="cpu"):
     """Apply the frozen readout to finite raw [T,C] values and calibrated [T] scores."""
-    x = np.asarray(x, dtype=np.float32)
+    x = np.asarray(x, dtype=np.float64)
     if x.ndim == 1:
         x = x[:, None]
     native = np.asarray(native, dtype=np.float64)
@@ -268,9 +274,7 @@ def support_scores(x, native, *, device="cpu"):
     for row in x.T:
         if row.min() == row.max():
             continue
-        z = row.astype(np.float64)
-        z -= z.mean()
-        z = (z / np.sqrt(np.mean(z*z) + 1.e-5)).astype(np.float32)
+        z = _support_unit(row)
         for d, idx in keys.items():
             if d == 1:
                 u = z

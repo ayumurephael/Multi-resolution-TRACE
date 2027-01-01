@@ -121,6 +121,9 @@ def _write_rank(model, dataset, indices, path, device, batch_size, workers, save
                 score = torch.where(out[valid],out[logits].float().sigmoid(),0.0)
                 return score.cpu().numpy(),out[valid].cpu().numpy()
             root, root_seen = get_score("root_logits","root_valid")
+            # TRACE ranks raw fused scores, preserving distinct high or low
+            # values that round to the same probability after sigmoid.
+            raw = out["root_scores"].float().cpu().numpy() if "root_scores" in out else None
             point, point_seen = get_score("anomaly_logits","anomaly_valid")
             arrays = {name:batch[name].numpy() for name in
                       ("index","channel_valid","E","R","R_known","row_valid","Y","Y_known")}
@@ -132,14 +135,19 @@ def _write_rank(model, dataset, indices, path, device, batch_size, workers, save
                 r_known = eligible & arrays["R_known"][j]
                 actual_rows = arrays["row_valid"][j]
                 y_known = actual_rows & arrays["Y_known"][j]
-                rs, ry = root[j,r_known], arrays["R"][j,r_known]
+                rankable = r_known & root_seen[j] if raw is not None else r_known
+                rs, ry = root[j,rankable], arrays["R"][j,rankable]
                 ps, py = point[j,y_known], arrays["Y"][j,y_known]
                 root_hist.add(rs,ry,n,m)
                 point_hist.add(ps,py,n,m)
                 if writer is not None:
                     writer.add(ancestor_code(n,fa,anc),ps,py)
-                nr, np_root = len(ry), int(ry.sum())
-                ap = average_precision(rs,ry) if m != 0 and 0 < np_root < nr else None
+                # Ledger counts retain all known labels and report exclusions.
+                nr, np_root = int(r_known.sum()), int(arrays["R"][j,r_known].sum())
+                order_scores = raw[j,rankable] if raw is not None else rs
+                if not np.isfinite(order_scores).all():
+                    raise ValueError("Nonfinite observed root ranking scores")
+                ap = average_precision(order_scores,ry) if m != 0 and 0 < ry.sum() < len(ry) else None
                 # Unknown rows cannot establish a known-healthy calibration window.
                 max_healthy = None
                 if m == 0 and (y_known == actual_rows).all() and len(py) and not py.any():

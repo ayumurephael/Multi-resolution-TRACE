@@ -168,6 +168,7 @@ class TraceConfig(SlotACERConfig):
     expected_architecture: ClassVar[str] = "srsa-acer-gru-w256-v1"
     architecture_id: str = expected_architecture
     evidence_mode: str = "point_ordered_corrected"
+    expected_rounds: ClassVar[int] = 3
     acer_iterations: int = 3
     update_mode: str = "gru_iteration"
     gru_hidden_size: int | None = None
@@ -181,7 +182,7 @@ class TraceConfig(SlotACERConfig):
         if self.gru_hidden_size is None:
             object.__setattr__(self, "gru_hidden_size", self.final_width)
         if (self.evidence_mode != "point_ordered_corrected" or
-                type(self.acer_iterations) is not int or self.acer_iterations != 3 or
+                type(self.acer_iterations) is not int or self.acer_iterations != self.expected_rounds or
                 self.update_mode != "gru_iteration" or self.gru_hidden_size != self.final_width or
                 self.gru_bias is not True or self.gru_init != "pytorch_uniform" or
                 self.decoder_version != "shared-unpatch-point-mlp-v1"):
@@ -211,11 +212,15 @@ class MultiResolutionConfig(TraceConfig):
 @dataclass(frozen=True)
 class GainMultiResolutionConfig(MultiResolutionConfig):
     """Three encodings, two-stage feature fusion and a single fine point decoder."""
-    expected_architecture: ClassVar[str] = "mr-trace-w256-atf-gw-srsa-fine-v2"
+    expected_architecture: ClassVar[str] = "mr-trace-w256-atf-gw-srsa-rca2-v3"
     architecture_id: str = expected_architecture
-    route_version: str = "gain-weighted-mm3-v1"
+    expected_rounds: ClassVar[int] = 2
+    acer_iterations: int = 2
+    root_aux_weight: float = 0.25
+    input_normalization: str = "trace-window-iqr-rms4-clip30-v1"
+    route_version: str = "gain-weighted-mm3-local-gram-v2"
     point_head_version: str = "native-fine-only-v1"
-    loss_version: str = "mr-fine-root-bce-point-bce-mask-mse-v2"
+    loss_version: str = "trace-two-round-bce-point-bce-mask-mse-v3"
     min_norm: float = 1e-6
     initial_threshold: float = -0.2
     gamma_floor: float = 1e-4
@@ -231,7 +236,9 @@ class GainMultiResolutionConfig(MultiResolutionConfig):
 
     def __post_init__(self):
         super().__post_init__()
-        for name in ("route_version", "point_head_version", "loss_version", "min_norm",
+        if type(self.root_aux_weight) is not float or not 0 < self.root_aux_weight < float("inf"):
+            raise ValueError("TRACE needs a finite positive first-round auxiliary weight")
+        for name in ("input_normalization", "route_version", "point_head_version", "loss_version", "min_norm",
                      "initial_threshold", "gamma_floor", "initial_gamma", "mm_steps",
                      "eps_mm", "trajectory_eps", "tau_min", "lag_radius", "route_slots",
                      "acer_radius", "gru_precision", "fusion_mode", "pool_inverse_temperature"):

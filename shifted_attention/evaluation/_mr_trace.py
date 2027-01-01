@@ -24,14 +24,8 @@ except ImportError:
 
 def normalize_windows(windows):
     """Return finite float32 windows centered and scaled per window and channel."""
-    windows = np.asarray(windows, dtype=np.float32)
-    if windows.ndim != 3 or not windows.size or not np.isfinite(windows).all():
-        raise ValueError("MR-TRACE requires finite, nonempty [B, T, C] inputs")
-    low, median, high = np.quantile(windows, [.25, .5, .75], axis=1, keepdims=True)
-    span = high - low
-    center = median.astype(np.float32)
-    scale = np.where(span >= 1e-3, np.maximum(1e-3, span / 1.349), 1.).astype(np.float32)
-    return np.ascontiguousarray(np.clip((windows - center) / scale, -30., 30.))
+    from ..trace_normalization import numpy_normalize
+    return numpy_normalize(windows)
 
 
 def masked_rows(x, valid):
@@ -374,11 +368,8 @@ def affinities(rq,rk,visible,a,floor,tiles):
     vis=visible.transpose(1,2)[:,None,None]
     q,qo=_unit(rq,vis,floor)
     k,ko=_unit(rk,vis,floor)
-    trajectory=k.transpose(3,4).flatten(-2)
-    norm=ko.sum(3,dtype=k.dtype).clamp_min(1.).rsqrt()
-    # Apply normalization after the dot product to avoid a second large copy of K.
-    c=(trajectory @ trajectory.transpose(-1,-2))*(norm.unsqueeze(-1)*norm.unsqueeze(-2))
-    gram=(.5*(c+c.transpose(-1,-2))).square()
+    from ..gw_gram import patch_gram
+    gram = patch_gram(k, ko, p_tile)
     reduce = _lme
     if (_accelerated(q) and q.size(3) >= 16 and q.size(4) >= 16
             and torch.cuda.get_device_capability(q.device)[0] >= 9):
@@ -813,8 +804,8 @@ class MRTrace(nn.Module):
 
 
 def build_model(state_dict, univariate=False):
-    """Build the frozen full or single-sensor detector from the same 19k checkpoint."""
-    omitted = ("mask_embedding", "reconstructor.", "evidence_compress.", "root_score.",
+    """Build the frozen full or single-sensor detector from the same TRACE export."""
+    omitted = ("root_theta", "root_bias", "mask_embedding", "reconstructor.", "evidence_compress.", "root_score.",
                "gru_norm.", "gru_cell.", "acer_")
     weights = {k: v for k, v in state_dict.items() if not k.startswith(omitted)}
     with torch.random.fork_rng(devices=[]):

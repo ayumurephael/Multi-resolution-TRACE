@@ -112,7 +112,7 @@ def check_trace(device,seed,precision,config_class=TraceConfig):
     obs[1]=False
     valid=obs.unflatten(-1,(-1,8)).any(-1)
     names=('unpatch.','point_pool.','point_compress.','point_score.','evidence_compress.',
-           'acer_','gru_','root_score.')
+           'acer_','gru_','root_score.','root_theta','root_bias')
     params={n:p for n,p in model.named_parameters() if n.startswith(names)}
     score_probe=torch.randn(2,37*8,device=device)/obs.any(1).sum()
     root_probe=torch.randn(2,3,device=device)/valid.any(-1).sum()
@@ -131,8 +131,14 @@ def check_trace(device,seed,precision,config_class=TraceConfig):
         try:
             with torch.autocast('cuda',torch.bfloat16):
                 scores,e=model.point_evidence(H,obs)
-                roots,ok,blocks=model.root_from_evidence(H,e,valid,return_blocks=True)
-                loss=(scores*score_probe).sum()+(roots*root_probe).sum()
+                if isinstance(cfg, GainMultiResolutionConfig):
+                    result=model.root_from_evidence(H,e,valid,return_readout=True)
+                    roots,ok,blocks=result["root_logits"],result["root_valid"],result["root_rounds"][:,-1]
+                    probe=(roots+cfg.root_aux_weight*result["root_first_logits"])/(1+cfg.root_aux_weight)
+                else:
+                    roots,ok,blocks=model.root_from_evidence(H,e,valid,return_blocks=True)
+                    probe=roots
+                loss=(scores*score_probe).sum()+(probe*root_probe).sum()
             gradients=torch.autograd.grad(loss,(H,e,*params.values()))
         finally:
             for handle in handles:handle.remove()

@@ -22,6 +22,7 @@ from launch_acer.validation_timing import checkpoint_cost, estimate, max_seconds
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--dataset", type=Path, required=True)
+    p.add_argument("--raw-cache", type=Path)
     p.add_argument("--policy", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--small", type=int, default=420)
@@ -56,7 +57,11 @@ def main():
     torch.manual_seed(17)
     model = SRSAACER(execution_config(cfg, profile), execution_profile=profile,
                      activation_extra_gib=policy["activation_extra_gib"][rank]).to(device).eval()
-    corpus = Corpus(args.dataset / "validation")
+    if gain:
+        from shifted_attention.raw_replay import RawReplay
+        corpus = RawReplay(args.dataset / "validation", args.raw_cache)
+    else:
+        corpus = Corpus(args.dataset / "validation")
     select, calibrate = validation_halves(corpus.table)
     if (len(select), len(calibrate)) != (168000, 168000):
         raise ValueError("unexpected validation release size")
@@ -87,16 +92,17 @@ def main():
     try:
         warmup = measure("selection", "warmup")
         measured = {}
-        for purpose in ("selection", "test"):
+        for purpose in (("selection",) if gain else ("selection", "test")):
             # Both purposes receive only selection indices. Test mode measures actual
             # gzip/ancestor-tally export; its pilot scores never leave the temp folder.
             measured[purpose] = [measure(purpose, f"{purpose}-{i}") for i in range(1 + args.replicates)]
         selection = estimate(measured["selection"], warmup["seconds"], 168000)
-        test = estimate(measured["test"], warmup["seconds"], 336000)
+        test = None if gain else estimate(measured["test"], warmup["seconds"], 336000)
         checkpoint = checkpoint_cost(model, cfg, root, device)
         # Calibration adds one quantile over healthy window peaks to the same SQL path.
         # Include warmup once, a 10 min fixed I/O/startup allowance, and repeated save cost.
-        overhead = (warmup["seconds"] + 5 * selection["budget_seconds"] + test["budget_seconds"]
+        overhead = (warmup["seconds"] + (4 if gain else 5) * selection["budget_seconds"]
+                    + (0 if gain else test["budget_seconds"])
                     + 30 * 1.25 * checkpoint["seconds"] + 600) / 3600
         if rank == 0:
             atomic_json(args.output, dict(sha=sha, execution_profile=profile, normalization_mode=cfg.normalization_mode,
@@ -108,7 +114,8 @@ def main():
                         stratum_columns=["width", "length_bin_index", "mode_id"],
                         length_bin_upper_edges=[256,512,1024,2048,4096], warmup=warmup, measured=measured,
                         selection=selection, synthetic_test=test, checkpoint=checkpoint,
-                        selection_passes=4, calibration_passes=1, synthetic_test_passes=1,
+                        selection_passes=4, calibration_passes=int(not gain), synthetic_test_passes=int(not gain),
+                        raw_hashes=getattr(corpus, "raw_hashes", None),
                         projection_headroom=.20, checkpoint_headroom=.25, fixed_allowance_seconds=600,
                         limitations="Pilot cardinality, trained score diversity, workload contention and final test I/O may differ.",
                         overhead_budget_hours=overhead))

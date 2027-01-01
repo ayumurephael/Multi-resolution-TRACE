@@ -20,7 +20,7 @@ from .train import diagnostic_counts, masks, reconstruction_coordinates, scaled_
 from .data import atomic_json
 
 
-def make_batch(i,step):
+def make_batch(i,step,config=None):
     # Vary masks and shapes by canonical window; one rank has no labels for RCA.
     g=torch.Generator().manual_seed(4009+100*step+i)
     b,t,n=1,17+(i%5)*4,1+(i%4)
@@ -32,13 +32,13 @@ def make_batch(i,step):
            E=torch.ones((1,n),dtype=torch.bool),R_known=torch.full((1,n),i%6!=0),
            R=torch.rand((1,n),generator=g)>.6,Y_known=torch.rand((1,t),generator=g)>.3,
            Y=torch.rand((1,t),generator=g)>.65)
-    selected,count=reconstruction_coordinates(b,8,17,[step],[i])
+    selected,count=reconstruction_coordinates(b,8,17,[step],[i],config=config)
     return b,selected,count
 
 
 def perform(model,indices,step,device,world,dist_mode,split):
     config = (model.module if dist_mode else model).config
-    items=[make_batch(i,step) for i in indices]
+    items=[make_batch(i,step,config) for i in indices]
     nums=sum((torch.cat((diagnostic_counts(masks(b),config),k.reshape(1))) for b,_,k in items),
              torch.zeros(3,dtype=torch.int64)).to(device)
     if dist_mode: dist.all_reduce(nums)

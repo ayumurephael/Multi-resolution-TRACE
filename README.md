@@ -1,145 +1,27 @@
-# MR-TRACE(ZS)
+# TRACE · 两轮根因定位与多分辨率异常检测
 
-[Model card](https://huggingface.co/ayumurephael/MR-TRACE-19k) · [19k checkpoint](https://github.com/ayumurephael/Multi-resolution-TRACE/releases/tag/mr-trace-19k) · [TSB-AD submission](https://github.com/thedatumorg/TSB-AD/pull/108) · [评测与复现](BENCHMARKS.md)
+本分支从 [MR-TRACE 的 331bace](https://github.com/ayumurephael/Multi-resolution-TRACE/tree/331bace4fc8f5f7aaabbd5bf4ab4abbc4c2c2678) 派生。训练模型标识为 `mr-trace-w256-atf-gw-srsa-rca2-v3`，含重建头共 33,161,347 个参数。去掉重建头后为 32,635,266 个，单独导出 TSAD 为 23,176,951 个。旧版 19k 权重与本分支的输入及读出契约不兼容。[历史说明](README-v2.md)、BENCHMARKS、docs/speed、docs/timercd 和旧论文附录均对应上游版本，复现实验请切回上述提交。
 
-MR-TRACE(ZS) detects anomalies in univariate and multivariate time series with a frozen 19,000-step checkpoint pretrained on synthetic data. The same checkpoint supports event-level root cause ranking and contains 33,161,345 parameters in total.
+## 前向与训练目标
 
-## TSB-AD results
+1. 入口 `SRSAACER(GainMultiResolutionConfig())` 接收未标准化观测 [B,T,C]、同形观测掩码、[B,T] 时钟、[B,C] 通道和 [B,T] 行掩码。仅对可见点以 FP64 求窗口中位数 c、IQR 和围绕 c 的均方根 R。尺度为 max(IQR/1.349,R/4)。非恒定通道输出 clip((x-c)/scale,−30,30)，空通道和常量置零。三路共享一次变换。遮挡视图重新用未遮挡点计算统计量和重建目标单位，可见参考没有变动的通道不计入重建 SSE 及其分母。详见 [归一化](shifted_attention/trace_normalization.py)。
+2. 保持 1/8/32 三路编码、双流各 256 维、8 层、8 头、两级独立门控 ATF 和细尺度逐点 PMA。将单位键按 patch 先计算内积平方，再跨位置累加。G_ij = Σₚ ⟨kᵢₚ,kⱼₚ⟩² / √(nᵢnⱼ)，缺失键为零，nᵢ 为自身有效位置数，空行置零。这等价于归一化后按位置拼接键外积再求 Gram，保持半正定，避免异号相消。亲和度和三步 MM 延续原定义。[分块实现](shifted_attention/gw_gram.py)在反向重算局部内积。
+3. [两轮 ACER-GRU](shifted_attention/model.py)从最终 ATF 表征出发，记忆初始化为零。两轮共享 K/V、GRU 和打分器。每个接收位置都保留全通道竞争和全证据时间范围。先固定目标与证据位置沿有效接收通道归一化，再对 log 竞争权重加时延偏置沿证据轴归一化。流式内核保留注意力质量的高低两部分，GRU 和最终标量打分使用 FP32。
+4. `root_rounds` 为 [B,2,C,P]。每一轮每个位置有至少两个有效通道才减去有效通道均值，单通道保留原值。取全窗有效位置最大值得 `root_round_scores`。两个峰可在不同时刻。令 a = sigmoid(θ)，排名分数 s = a·peak₁ + (1−a)·peak₂。`root_scores` 返回 s，`root_logits` 返回 s+b₀。θ、b₀ 初值均为 0。空通道用 `root_valid` 排除。R_known 和 E 仅用于监督。事件级评测允许 `--root-readout equal-context` 或 `full`，都使用完整接收区间。
+5. [训练](shifted_attention/train.py)将 BCE(s+b₀) 和 0.25·BCE(peak₁+b₀) 相加再除以 1.25。RCA、逐点 TSAD 和遮挡重建分别按六卡全局有效通道、点和标量数归一化，再等权相加。0.25 是本轮固定的首轮辅助系数。没有使用标注时刻筛选根因峰。
 
-MR-TRACE(ZS) achieved **58.0537%** VUS-PR on TSB-AD-U and **59.8487%** on TSB-AD-M. Each file has equal weight within its split. Higher values are better for all nine metrics.
+## 复现与验收
 
-| Metric ↑ | TSB-AD-U · 350 | TSB-AD-M · 180 |
-|:--|--:|--:|
-| VUS-PR | **58.0537%** | **59.8487%** |
-| VUS-ROC | 91.2765% | 91.8185% |
-| AUC-PR | 52.4026% | 56.9420% |
-| AUC-ROC | 88.7901% | 90.0529% |
-| Standard-F1 | 55.0839% | 60.3929% |
-| PA-F1 | 74.5610% | 79.6220% |
-| Event-based-F1 | 66.1753% | 70.8824% |
-| R-based-F1 | 51.7670% | 54.7347% |
-| Affiliation-F | 90.6259% | 90.3621% |
+Linux，6×H100，PyTorch 2.10、CUDA 12.8、Triton 3.6。云端环境由 `TRACE_ENV` 指定，其默认值、数据目录与启动流程在 [gw_node.sh](launch_trace/gw_node.sh)。数据不随代码分发。使用 201.6 万窗正式版索引与同 UID 的 `raw-replay-v1` 原始观测。seed 17 的固定顺序覆盖 720,000 个训练窗，四次选模各覆盖相同的 168,000 个独立验证窗。[读取器](shifted_attention/raw_replay.py)校验索引、清单及逐窗 SHA-256，缺失即失败。校准和合成测试分区尚无原始观测缓存，训练结束后保留为待评测，禁止以旧裁剪值替代。
 
-[TSB-AD-U · 350 CSV rows](https://github.com/ayumurephael/TSB-AD/blob/5ede87ac45a10b3154580a6158f57c2c0774aa3d/benchmark_exp/leaderboard_results/Uni_MR-TRACE%28ZS%29.csv) · [TSB-AD-M · 180 CSV rows](https://github.com/ayumurephael/TSB-AD/blob/5ede87ac45a10b3154580a6158f57c2c0774aa3d/benchmark_exp/leaderboard_results/Multi_MR-TRACE%28ZS%29.csv)
-
-The results use a replay of the frozen 19k logits with the submitted scoring pipeline. The official U and M runners were checked on individual series. Device and precision differences can slightly change scores.
-
-## TimeRCD Table 1
-
-The [17-method comparison](docs/timercd/README.md) includes all of TimeRCD Table 1, Opus 4.8 Loop and MR-TRACE(ZS). Results use four metrics and 16 sources. Download the [interactive table](docs/timercd/TimeRCD-Table1.html) or view the [one-page PDF](docs/timercd/TimeRCD-Table1.pdf).
-
-| Dataset macro average | MR-TRACE(ZS) VUS-PR ↑ | Time-RCD, published ↑ | Opus 4.8 Loop, published ↑ |
-|:--|--:|--:|--:|
-| Univariate | 48.68% | 50.55% | 53.85% |
-| Multivariate | 47.23% | 25.99% | 35.16% |
-
-A [paired protocol audit](docs/timercd/paired/README.md) separates file selection, inference context, period estimation and averaging. On full recordings shared by both univariate lists (198 files), MR-TRACE trailed the Time-RCD rerun by 0.27 percentage points. On the other 152 TSB-AD-U files it led by 21.04 points. These reruns use the TSB-AD Time-RCD adapter. The table above cites the original paper values.
-
-## Detector size and inference latency
-
-The optimized 19k detector uses 11,773,360 parameters on U and 23,176,951 on M. The single-channel detector is 49.20% smaller. Measurements below use identical inputs on a shared H100 PCIe. Medians reflect three timed calls after warm-up and graph preparation. The two lengths use the same input series within each split.
-
-| Input | Previous (s) ↓ | Optimized (s) ↓ | Speedup ↑ |
-|:--|--:|--:|--:|
-| U · 2,048 × 1 | 0.4209 | 0.1572 | 2.68× |
-| U · 8,192 × 1 | 0.8147 | 0.2828 | 2.88× |
-| M · 2,048 × 19 | 1.8050 | 0.5644 | 3.20× |
-| M · 8,192 × 19 | 9.3003 | 3.5236 | 2.64× |
-
-On 16 full recordings of varying lengths, total runtime including first calls fell from **66.90 s to 45.28 s** (1.48×). Two files took longer. Predictions matched point for point on all 16. A separate [530-file readout replay](docs/speed/support/README.md) preserved U and M VUS-PR to four decimal places in percent.
-
-[Compare 60 leaderboard methods](docs/speed/README.md) · [Interactive timing table](docs/speed/index.html) · [Raw measurements](docs/speed/measurements.csv) · [Paired reproduction](docs/speed/paired/README.md)
-
-## Run inference
-
-Install this branch with `python -m pip install -e .`. Pass a finite `[time]` or `[time, channels]` array. The detector uses a CUDA device when available and otherwise runs on CPU.
-
-```python
-import numpy as np
-from shifted_attention.evaluation.mr_trace import score
-
-x = np.load("observations.npy", allow_pickle=False)
-scores = score(x)
-assert scores.shape == (len(x),)
-```
-
-The output contains one finite score per timestamp. Higher scores indicate stronger anomaly evidence.
-
-The first call downloads and verifies [MR-TRACE-19k.pt](https://huggingface.co/ayumurephael/MR-TRACE-19k/resolve/cff2bb61be856053e5ef4a25f643ea2dd8b5c0e8/MR-TRACE-19k.pt). To reuse local weights, pass `score(x, checkpoint="models/MR-TRACE-19k.pt")` or set `MR_TRACE_WEIGHTS`. The expected SHA-256 is `85345840f028b3f69b71c7d76c20a6371bf96e2a52eed863c62e785046783324`.
-
-## Architecture and training
-
-The channel router performs three differentiable majorization updates with a gain-weighted diagonal metric, a shared source redundancy penalty and an unused-mass option. The lag reader consumes the resulting source mass. Model-internal resolutions are 1, 8 and 32. The learned internal features and the outer views serve separate roles.
-
-[Method](docs/gw-srsa/PAPER_METHOD.zh-CN.md) · [Router](docs/gw-srsa/IMPLEMENTATION_APPENDIX.zh-CN.md) · [Lag reader](docs/gw-srsa/LAG_KERNEL_APPENDIX.zh-CN.md) · [Integration](docs/gw-srsa/INTEGRATION_APPENDIX.zh-CN.md) · [Specification](docs/gw-srsa/spec.json)
-
-## Scheduling on a shared node
-
-Training retains a one-window microbatch. [The scheduler](shifted_attention/gw_placement.py) profiles each card by width and length, excludes untested memory envelopes, bounds cold-start outliers and assigns the longest predicted tasks first. It can place a large window's supervised and masked passes on different devices. The masks, three loss denominators and sample IDs are unchanged. Rank synchronizations use one shared optimizer step. At pilot completion, `pilot-views.json` records a check of all executed ordinals, view roles and mask fingerprints against the canonical sampler.
-
-[Evaluation](shifted_attention/packed_validation.py) uses measured pack sizes 1, 2, 4 or 8, grouping compatible windows of one width with a small length spread. Masks exclude right padding. Synthetic selection, calibration and test run with FP32 projections and TF32 disabled. Lossless score records preserve ties for global and stratified metrics. Training retains its BF16 matmuls and FP32 accumulators. Validation, calibration and synthetic test coverage remain complete. These changes can alter floating-point reduction order. The regression suite compares packed and individual predictions, masks, denominators and aggregate outputs.
-
-## Verify and launch v2
-
-Use the environment below with PyTorch, Triton, pytest and the replacement 2,016,000-window release. Run at the repository root. The node script expects the research platform environment, corpus and reader cache paths defined in [gw_node.sh](launch_trace/gw_node.sh). Set `TRACE_ENV` if the platform environment file has a different location. Use one fresh artifact directory per qualification.
-
-```bash
-python3 -m pytest -q tests/test_gain_*.py
+~~~bash
+# 从核验过的 GitHub 分支提交启动，选择空的输出目录
 export EXPECTED_SHA="$(git rev-parse HEAD)"
-test "$EXPECTED_SHA" = "$(git ls-remote origin refs/heads/Gain-Weighted-Anti-Redundancy-SRSA | cut -f1)"
-export ARTIFACTS="/data1/$USER/2026-12-17/gw-srsa/$EXPECTED_SHA/fp32"
-bash launch_trace/gw_node.sh qualify
-# After successful qualification and inspection of the timing receipts
-bash launch_trace/gw_node.sh train
-```
+export ARTIFACTS="/data1/$USER/2027-01-01/TRACE/runs/$EXPECTED_SHA"
+bash launch_trace/gw_node.sh qualify-and-train
+~~~
 
-Six H100s run 24 global windows per update. Both views of every window are evaluated. The pilot runs 8 warm-up and 96 measured updates and times validation. Admission enforces a 48-hour forecast including the training margin and evaluation. Production starts from scratch with seed 17 for 30,000 steps. Use `resume` in place of `train` only with a matching recovery checkpoint. [Production settings](launch_trace/production.py) and [execution tiles](shifted_attention/train.py) are checked against the pilot. The CPU reference in [gw_reference.py](shifted_attention/gw_reference.py) is for small numerical checks. [gw_srsa.py](shifted_attention/gw_srsa.py), [gw_mm.py](shifted_attention/gw_mm.py) and [gw_lag.py](shifted_attention/gw_lag.py) implement the training path.
-
----
-
-# Earlier release · Multi-resolution TRACE v1
-
-The instructions and counts below describe the original three-decoder baseline only.
-
-A joint offline anomaly detector and root-variable ranker built on [TRACE](https://github.com/ayumurephael/TRACE/tree/aaf1f755388514304378f97e0ef1f16b42a48daf). The full training model has **47,044,495 parameters**. No benchmark results or weights from earlier models are attributed to this model.
-
-[Method (中文)](docs/PAPER_METHOD.zh-CN.md) · [Implementation notes (中文)](docs/IMPLEMENTATION_APPENDIX.zh-CN.md) · [Configuration](docs/spec.json) · [Evaluation](BENCHMARKS.md)
-
-## Computation
-
-- The shared 32-to-256 corrected projection reads eight values, eight observation bits, eight row bits and eight statistics from the normalized native support. Each sensor contributes mean, population standard deviation, minimum, maximum, mean absolute first and second differences, median and IQR. Gaps break differences. Tail blocks retain real samples.
-- Within a window, native and learned 8x and 32x views share eight SRSA layers. Two progressive fusion stages align each sensor separately. The temporal and relational streams use separate source distributions.
-- Three independent point heads receive enhanced features. Their aligned logits yield mean Softplus evidence and one equivalent logit. The fine branch also conditions three rounds of ACER-GRU. Each root has a binary target. Reconstruction uses only masked native tokens.
-
-## CPU example
-
-```python
-import torch
-from shifted_attention import MultiResolutionConfig, SRSAACER
-
-model = SRSAACER(MultiResolutionConfig()).eval()
-x = torch.randn(1, 257, 4)
-clock = torch.arange(257, dtype=torch.float64)[None]
-with torch.inference_mode():
-    out = model(x, torch.isfinite(x), clock, torch.ones(1, 4, dtype=torch.bool))
-    point_scores = torch.nn.functional.softplus(out["anomaly_logits"])
-    roots = out["root_logits"].sigmoid()
-```
-
-The example uses random weights. For real inputs retain the returned validity masks. Check [model tests](tests/test_mr_model.py), [training tests](tests/test_mr_training.py) and [benchmark tests](tests/test_mr_evaluation.py).
-
-## Six H100s, one node
-
-Install PyTorch with CUDA, the matching Triton runtime and the project test dependencies. The launcher expects an authenticated local `replacement-2016k-v2` corpus with verified manifests, a writable reader cache and an environment script. Set the environment paths for the target installation. No data, secrets or personal credentials are included.
-
-```bash
-export EXPECTED_SHA="$(git rev-parse HEAD)"
-test "$EXPECTED_SHA" = "$(git ls-remote origin refs/heads/main | cut -f1)"
-export ARTIFACTS="/data1/$USER/mr-trace/$EXPECTED_SHA"
-bash launch_trace/mr_node.sh qualify
-bash launch_trace/mr_node.sh train
-```
-
-Qualification checks the CUDA kernels, DDP gradient and replay parity, all seven channel widths, long windows, the 720,000-window placement, 8 warmup and 96 measured dual-view updates, then estimates validation and checkpoint costs. Training fails admission above 72 hours including the time reserve. Use `resume` for an interrupted admitted run with the same SHA and artifact directory.
-
-Production starts from scratch with seed 17, 30,000 steps, global batch 24, 3,000-step warmup and cosine decay. Each global window contributes a clean and a masked view. Recovery checkpoints are taken every 1,000 steps. Joint selection uses synthetic validation at 8k, 16k, 24k and 30k. The test benchmark is outside the selection loop.
+- 依次运行 CUDA 对照、六卡头部梯度与 DDP 重放、显存和形状测量、全 30,000 步分配检查、8 步预热与 96 步有效计时、分层验证和检查点开销计时。测速权重和优化器状态全部丢弃。准入使用每步六卡最大耗时，训练加 10% 余量，验证按重复实测较慢斜率再加 20%，另计保存和启动。总预算超过 48 小时即拒绝启动。
+- 正式训练从零初始化，30,000 步，全局批量 24，逐窗双视图。AdamW，前 3,000 步预热，峰值 0.0003，终值 0.00003。每 1,000 步保存恢复点，在 8k、16k、24k、30k 按 (根因 mAP + 逐点 AP)/2 选模。正式进程有 48 小时墙钟限制，资源争用下可能仅保留最近的恢复点。
+- `probe/throughput.json` 记录逐卡计时和峰值，`validation-timing.json` 记录开销，`checkpoints/seed-17/admission.json` 和 `run.json`（同目录）记录实际准入结果、训练参数和 SHA。相同源码、分配策略、数据及已保存状态可用 `bash launch_trace/gw_node.sh resume` 恢复。恢复前应重新核对剩余时间预算。
+- 可运行 `python -m pytest -q tests` 检查参考实现。导出异常检测权重使用 `python -m shifted_attention.evaluation export --checkpoint "$ARTIFACTS/checkpoints/seed-17/best.pt" --output trace-tsad.pt --tasks tsad`，联合推理改用 `--tasks both`。

@@ -86,7 +86,7 @@ def _reference(x, native):
     y = _center(native)
     total = np.zeros_like(y)
     for signal in x.T.astype(float):
-        normalized = (signal - signal.mean()) / np.sqrt(signal.var() + 1.e-5)
+        normalized = (signal - signal.mean()) / np.sqrt(signal.var()) if np.ptp(signal) else np.zeros_like(signal)
         for d in RATES:
             m = (n+d-1)//d
             if m < 66:

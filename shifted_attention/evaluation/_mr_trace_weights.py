@@ -1,32 +1,46 @@
-"""Verified tensor-only checkpoint for MR-TRACE(ZS)."""
-import hashlib
+"""Only explicit, config-bearing TRACE exports are eligible for the compact path."""
 import os
+import pickle
 from pathlib import Path
-import tempfile
 
 import torch
 
-NAME = "MR-TRACE-19k.pt"
-SHA256 = "85345840f028b3f69b71c7d76c20a6371bf96e2a52eed863c62e785046783324"
-URL = "https://huggingface.co/ayumurephael/MR-TRACE-19k/resolve/cff2bb61be856053e5ef4a25f643ea2dd8b5c0e8/" + NAME
+from ..config import GainMultiResolutionConfig, config_from_checkpoint
+from .inference import EXPORT_FORMAT
+
+
+def _config(ckpt):
+    if not isinstance(ckpt, dict) or ckpt.get("export_format") != EXPORT_FORMAT:
+        return None
+    cfg = config_from_checkpoint(ckpt["model_config"])
+    if not isinstance(cfg, GainMultiResolutionConfig) or cfg.allow_test_fixture:
+        return None
+    state = ckpt["model"]
+    tasks = ckpt.get("tasks")
+    if (tasks not in {"tsad", "both"} or cfg.aux_reconstruction
+            or any((name in state) != (tasks == "both") for name in ("root_theta", "root_bias"))
+            or sum(v.numel() for v in state.values()) != ckpt["parameter_count"]):
+        raise ValueError("Invalid TRACE export")
+    return cfg
+
+
+def release_config(path):
+    """Inspect metadata without allocating tensors or unpickling optimizer objects."""
+    try:
+        payload = torch.load(path, weights_only=True, map_location="meta")
+    except (RuntimeError, pickle.UnpicklingError, EOFError):
+        return None
+    return _config(payload)
 
 
 def load_weights(path=None):
-    """Check a user-provided or cached file, including on offline cache hits."""
-    path = path or os.environ.get("MR_TRACE_WEIGHTS")
-    if path is None:
-        path = Path(torch.hub.get_dir()) / "checkpoints" / NAME
-        if not path.exists():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
-                tmp_path = Path(tmp) / NAME
-                torch.hub.download_url_to_file(URL, str(tmp_path), hash_prefix=SHA256)
-                os.replace(tmp_path, path)
-    with open(path, "rb") as f:
-        digest = hashlib.sha256()
-        for chunk in iter(lambda: f.read(1024**2), b""):
-            digest.update(chunk)
-        if digest.hexdigest() != SHA256:
-            raise ValueError(f"MR-TRACE(ZS) checksum mismatch for {path}")
-        f.seek(0)
-        return torch.load(f, map_location="cpu", weights_only=True)
+    path = path or os.environ.get("TRACE_WEIGHTS")
+    if not path:
+        raise ValueError("Provide a TRACE export via checkpoint= or TRACE_WEIGHTS")
+    try:
+        payload = torch.load(Path(path), weights_only=True, map_location="cpu")
+    except (RuntimeError, pickle.UnpicklingError, EOFError) as exc:
+        raise ValueError("Invalid TRACE export") from exc
+    if _config(payload) is None:
+        raise ValueError("Use an explicit production TRACE export, not bare legacy weights")
+    return payload["model"]
